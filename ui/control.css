@@ -1,0 +1,429 @@
+/* Feature-owned internals only; Burrow owns Settings surfaces and Archive tracks. */
+.ba-settings,
+.ba-projects,
+.ba-archive,
+.ba-run-dialog {
+  min-width: 0;
+  color: var(--text);
+}
+:is(.ba-settings, .ba-projects, .ba-archive, .ba-run-dialog) *,
+:is(.ba-settings, .ba-projects, .ba-archive, .ba-run-dialog) *::before,
+:is(.ba-settings, .ba-projects, .ba-archive, .ba-run-dialog) *::after {
+  box-sizing: border-box;
+}
+:is(.ba-settings, .ba-projects, .ba-archive, .ba-run-dialog) :is(h2, h3, p) {
+  overflow-wrap: anywhere;
+}
+.ba-heading,
+.ba-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--settings-control-gap, 8px);
+  min-width: 0;
+}
+.ba-heading {
+  justify-content: space-between;
+}
+.ba-heading h2,
+.ba-heading h3 {
+  margin: 0;
+  color: var(--text-strong);
+}
+.ba-heading h2 {
+  font-size: 16px;
+}
+.ba-heading h3 {
+  font-size: 14px;
+}
+.ba-actions > button {
+  flex: 0 0 auto;
+  width: auto;
+}
+.ba-muted {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.ba-message,
+.ba-error,
+.ba-warning,
+.ba-execution {
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+.ba-error {
+  color: var(--danger);
+}
+.ba-warning {
+  color: var(--warn);
+  padding: 9px 12px;
+  border-left: 3px solid var(--warn);
+  background: color-mix(in srgb, var(--warn) 5%, transparent);
+  display: grid;
+  gap: 5px;
+}
+.ba-warning p {
+  margin: 0;
+}
+:is(.ba-settings, .ba-projects, .ba-archive, .ba-run-dialog)
+  :is(button, summary, pre):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.ba-projects {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.ba-projects h2 {
+  font-size: 16px;
+  margin: 0;
+}
+.ba-project-list {
+  display: grid;
+  align-content: start;
+  gap: var(--settings-control-gap, 8px);
+  min-width: 0;
+}
+.ba-projects .ba-project-choice {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  padding: 11px 12px;
+  text-align: left;
+  white-space: normal;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: transparent;
+  overflow-wrap: anywhere;
+}
+.ba-projects .ba-project-choice[aria-pressed='true'] {
+  border-color: var(--accent-border);
+  background: var(--panel-2);
+  box-shadow: inset 3px 0 var(--accent);
+}
+.ba-settings {
+  container: ba-editor / inline-size;
+}
+.ba-settings [hidden] {
+  display: none;
+}
+.ba-project-form {
+  display: grid;
+  gap: var(--settings-section-gap, 24px);
+}
+.ba-settings-pair {
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--settings-pane-gap, 20px);
+}
+.ba-field-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--settings-field-pair-gap, 12px);
+  align-items: start;
+}
+.ba-settings .settings-stack {
+  display: grid;
+  gap: var(--settings-field-pair-gap, 12px);
+  align-content: start;
+}
+.ba-settings .settings-stack > h2 {
+  margin-bottom: 0;
+}
+.ba-settings .field {
+  margin: 0;
+}
+.ba-settings textarea {
+  resize: vertical;
+}
+.ba-runner-rows {
+  display: grid;
+  gap: var(--settings-field-pair-gap, 12px);
+  min-width: 0;
+}
+.ba-availability {
+  display: grid;
+  gap: var(--settings-control-gap, 8px);
+  margin-bottom: var(--settings-field-pair-gap, 12px);
+}
+.ba-runner {
+  min-width: 0;
+  padding: 14px 0;
+  margin: 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 12px;
+}
+.ba-runner legend {
+  font-size: 12px;
+  font-weight: 650;
+  padding: 0 8px 0 0;
+  color: var(--text-strong);
+}
+.ba-runner-action {
+  align-self: end;
+  justify-self: end;
+}
+.ba-runner-action button {
+  width: auto;
+}
+.ba-settings-footer {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+  display: grid;
+  gap: 8px;
+}
+.ba-settings-footer .settings-status {
+  margin: 0;
+}
+.ba-manual {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+  margin-top: 20px;
+  display: grid;
+  gap: 8px;
+}
+@container ba-editor (min-width: 900px) {
+  .ba-settings-pair {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container ba-editor (max-width: 430px) {
+  .ba-field-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+/* Native dialog, same controls and tokens as the surrounding application. */
+.ba-run-dialog {
+  width: min(680px, calc(100vw - 40px));
+  max-height: calc(100dvh - 48px);
+  padding: 24px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  color: var(--text);
+  overflow: auto;
+}
+.ba-run-dialog::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+.ba-run-dialog > .ba-heading {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 16px;
+  margin-bottom: 18px;
+  align-items: start;
+}
+.ba-run-dialog .ba-heading p {
+  margin-top: 5px;
+}
+.ba-dialog-body,
+.ba-form {
+  display: grid;
+  gap: 16px;
+}
+.ba-run-dialog .field {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  min-width: 0;
+}
+.ba-run-dialog .field > :is(input, textarea) {
+  width: 100%;
+  min-width: 0;
+  background: var(--surface-input);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 9px 10px;
+  font: inherit;
+  line-height: 1.55;
+}
+.ba-run-dialog textarea {
+  resize: vertical;
+}
+.ba-run-dialog .field > :is(input, textarea):focus {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 1px;
+}
+.ba-run-dialog [readonly] {
+  color: var(--muted);
+}
+/* Native Archive split reader and selection styles are reused without a second shell/title. */
+.ba-archive .archive-session-card {
+  display: block;
+  text-align: left;
+}
+.ba-archive .archive-session-card h3 {
+  overflow-wrap: anywhere;
+}
+.ba-archive .archive-session-main {
+  min-width: 0;
+}
+.ba-archive .archive-session-meta {
+  flex-wrap: wrap;
+}
+.ba-archive .archive-reader-toolbar {
+  align-items: start;
+  flex-shrink: 0;
+}
+.ba-archive .archive-reader-toolbar > div {
+  min-width: 0;
+}
+.ba-archive .archive-reader-toolbar > button {
+  flex-shrink: 0;
+}
+.ba-archive .archive-reader-toolbar h2 {
+  margin: 0 0 5px;
+  overflow-wrap: anywhere;
+}
+.ba-audit-body {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 16px;
+  min-width: 0;
+  padding-bottom: 24px;
+}
+.ba-outcome-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+}
+.ba-verdict {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.ba-verdict [data-verdict='pass'] {
+  color: var(--ok);
+}
+.ba-verdict [data-verdict='fail'] {
+  color: var(--danger);
+}
+.ba-verdict :is([data-verdict='inconclusive'], [data-verdict='split']) {
+  color: var(--warn);
+}
+.ba-report-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 10px;
+}
+.ba-report-tabs button {
+  display: grid;
+  grid-template-rows: 1fr auto;
+  gap: 4px;
+  text-align: left;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  min-width: 0;
+  white-space: normal;
+}
+.ba-report-tabs [aria-selected='true'] {
+  border-color: var(--accent-border);
+  background: var(--panel-2);
+  box-shadow: inset 0 -2px var(--accent);
+}
+.ba-report-panel {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.ba-report-panel h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.ba-report {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  min-width: 0;
+  margin: 0;
+  padding: 16px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: var(--surface-sunken);
+  color: var(--text);
+  font:
+    13px/1.7 ui-sans-serif,
+    system-ui,
+    sans-serif;
+  tab-size: 2;
+}
+.ba-evidence {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  color: var(--muted);
+}
+.ba-disclosure {
+  min-width: 0;
+}
+.ba-disclosure > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 4px 0;
+}
+.ba-disclosure[open] > summary {
+  margin-bottom: 12px;
+}
+.ba-request-snapshot {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.ba-facts {
+  margin: 0;
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+.ba-facts dt {
+  color: var(--muted);
+}
+.ba-facts dd {
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+}
+.ba-source-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ba-runners > h2 {
+  font-size: 18px;
+  margin: 0;
+  color: var(--text-strong);
+}
+.ba-archive .archive-reader-toolbar {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+.ba-archive .archive-reader-pane {
+  container: ba-reader / inline-size;
+}
+@container ba-reader (max-width: 540px) {
+  .ba-archive .archive-reader-toolbar {
+    flex-direction: column;
+    gap: 10px;
+  }
+  .ba-report-tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ba-report-tabs > :last-child {
+    grid-column: 1 / -1;
+  }
+  .ba-report-tabs button {
+    overflow-wrap: anywhere;
+  }
+}
