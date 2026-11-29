@@ -530,7 +530,7 @@ export async function activate(context) {
     ['auditor_submit', { type: 'object', required: ['requestId', 'projectId', 'subject', 'objective'], properties: {
       requestId: { type: 'string' }, projectId: { type: 'string' }, subject: { type: 'string' },
       objective: { type: 'string' }, references: { type: 'string' }, wake: { type: 'boolean',
-        description: 'True only when the operator requested a standalone audit report. Default false: use the returned waitReceiptId with native mod_wait and a saved work checkpoint.' } }, additionalProperties: false },
+        description: 'True for a standalone audit report the operator requested. Default false: a returned waitReceiptId can be used with native mod_wait when continued work depends on the result.' } }, additionalProperties: false },
     async (body, who, signal, caller) => {
       shape(body, ['requestId', 'projectId', 'subject', 'objective', 'references', 'wake'], 'invalid_audit_request');
       const { wake = false, ...auditInput } = body;
@@ -550,7 +550,7 @@ export async function activate(context) {
     (body, who, signal) => { shape(body, ['id'], 'invalid_cancel_request'); return cancel(body.id, signal, who.agentId); }],
   ];
   for (const [name, inputSchema, handler] of specs) context.tools?.register({ name, description: name === 'auditor_submit'
-      ? 'Dispatch independent auditors. For a quality gate, omit wake, then use the returned waitReceiptId with mod_wait and checkpoint the remaining work. Do not publish or report completion before applying the formal verdict. Pass clears the gate; Fail, Split or Inconclusive do not. Set wake:true only for a standalone audit report the operator asked for.'
+      ? 'Dispatch independent auditors when an inspection is requested or useful. Reports and verdicts are evidence for the agent to evaluate under the operator’s requirements, not mandatory approval or instructions to repair or re-audit. With wake omitted, the returned waitReceiptId supports mod_wait when continued work needs the result; save the original scope and next decision. Set wake:true for a standalone audit report the operator asked for. Result delivery does not choose review or release policy.'
       : `Burrow Auditor: ${name.replaceAll('_', ' ')}`,
     inputSchema, availability: 'mod-authorized', async handler(args, caller) {
       try {
