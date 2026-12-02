@@ -11,7 +11,8 @@ export function runDialog({ doc, api, signal, changed }) {
     failure = '',
     accepted = null,
     opener = null;
-  let draft = { subject: '', objective: '', references: '' };
+  const emptyDraft = () => ({ subject: '', snapshot: '', objective: '', references: '' });
+  let draft = emptyDraft();
   const dialog = el('dialog', { class: 'ba-run-dialog', 'aria-labelledby': `${id}-title` });
   doc.body.append(dialog);
   const dirty = () => Boolean(pending || (!accepted && Object.values(draft).some((v) => v.trim())));
@@ -51,7 +52,12 @@ export function runDialog({ doc, api, signal, changed }) {
       const node = el(rows ? 'textarea' : 'input', {
         name,
         rows,
-        required: name !== 'references',
+        required: name === 'subject' || name === 'objective' ||
+          (name === 'snapshot' && project?.auditMode === 'strict'),
+        ...(name === 'snapshot' ? {
+          'aria-label': `Snapshot / reference${project?.auditMode === 'strict' ? '' : ' (optional)'}`,
+          'aria-describedby': `${id}-snapshot-help`,
+        } : {}),
         readonly: locked,
         ...(rows ? {} : { type: 'text', autocomplete: 'off' }),
       });
@@ -66,19 +72,29 @@ export function runDialog({ doc, api, signal, changed }) {
     const actions = el('div', { class: 'ba-actions' }, button('Close', close, { disabled: busy }));
     const body = el('div', { class: 'ba-dialog-body' });
     if (accepted)
-      body.append(
+      body.append(...[
         el(
           'p',
           { class: 'ba-message', role: 'status' },
           `Audit accepted · ${states[accepted.status]}. Reports appear in Archive → Auditor.`,
         ),
+        accepted.policy && el('p', { class: 'ba-message' },
+          `Policy: ${accepted.policy.mode === 'strict' ? 'Strict' : 'Engineer'} · ${accepted.policy.reason}`),
+        accepted.snapshot && el('p', { class: 'ba-message ba-source-text' },
+          el('strong', {}, 'Snapshot / reference: '), accepted.snapshot),
         el('p', { class: 'ba-muted' }, `Audit ID: ${accepted.id}`),
-      );
+      ].filter(Boolean));
     else {
       const form = el(
         'form',
         { class: 'ba-form' },
         field('Subject', control('subject')),
+        field(
+          `Snapshot / reference${project?.auditMode === 'strict' ? '' : ' (optional)'}`,
+          control('snapshot'),
+          el('span', { id: `${id}-snapshot-help` },
+            'Exact subject identity: commit, artifact, document revision, or other reference.'),
+        ),
         field('Objective', control('objective', 4)),
         field('References (optional)', control('references', 3)),
         el(
@@ -106,7 +122,7 @@ export function runDialog({ doc, api, signal, changed }) {
             () => {
               pending = null;
               accepted = null;
-              draft = { subject: '', objective: '', references: '' };
+              draft = emptyDraft();
               failure = '';
               render();
               publish();
@@ -143,7 +159,7 @@ export function runDialog({ doc, api, signal, changed }) {
           el(
             'p',
             { class: 'ba-muted' },
-            `${project?.runners.length || 0} saved runner${project?.runners.length === 1 ? '' : 's'} · saved project configuration`,
+            `${project?.runners.length || 0} saved runner${project?.runners.length === 1 ? '' : 's'} · ${project?.auditMode === 'strict' ? 'Strict' : 'Engineer'} policy`,
           ),
         ),
         actions,
@@ -159,8 +175,18 @@ export function runDialog({ doc, api, signal, changed }) {
         render();
         return;
       }
+      if (project.auditMode === 'strict' && !draft.snapshot.trim()) {
+        failure = 'Enter the exact snapshot or reference for this Strict audit.';
+        render();
+        dialog.querySelector('[name="snapshot"]')?.focus();
+        return;
+      }
       try {
-        pending = { requestId: requestId(win.crypto), projectId: project.id, ...draft };
+        const { snapshot, ...input } = draft;
+        pending = {
+          requestId: requestId(win.crypto), projectId: project.id, ...input,
+          ...(snapshot.trim() ? { snapshot } : {}),
+        };
       } catch {
         failure = 'This browser cannot create a secure request key. No audit was submitted.';
         render();
@@ -180,7 +206,7 @@ export function runDialog({ doc, api, signal, changed }) {
       if (signal.aborted) return;
       accepted = data.audit;
       pending = null;
-      draft = { subject: '', objective: '', references: '' };
+      draft = emptyDraft();
     } catch (cause) {
       if (!signal.aborted)
         failure = errorText(
@@ -205,12 +231,12 @@ export function runDialog({ doc, api, signal, changed }) {
     open(saved, trigger) {
       if (project?.id !== saved.id && dirty()) return false;
       if (project?.id !== saved.id) {
-        draft = { subject: '', objective: '', references: '' };
+        draft = emptyDraft();
         accepted = null;
       }
       if (accepted) {
         accepted = null;
-        draft = { subject: '', objective: '', references: '' };
+        draft = emptyDraft();
       }
       project = structuredClone(saved);
       opener = trigger || doc.activeElement;
@@ -230,7 +256,7 @@ export function runDialog({ doc, api, signal, changed }) {
       pending = null;
       accepted = null;
       failure = '';
-      draft = { subject: '', objective: '', references: '' };
+      draft = emptyDraft();
       if (dialog.open) dialog.close();
     },
     dispose() {

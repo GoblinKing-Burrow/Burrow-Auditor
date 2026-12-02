@@ -11,12 +11,14 @@ import {
 } from './shared.js';
 import { runDialog } from './run-dialog.js';
 
+let mounts = 0;
 export const settingsSections = [
   { id: 'projects', label: 'Projects', layout: 'form-inventory' },
 ];
 
 export function mountSettings(ctx) {
   const { primary, overflow, api, confirm, navigate, setDraft } = ctx;
+  const prefix = `ba-settings-${++mounts}`;
   const doc = document,
     { el, button, field } = view(doc);
   const sheet = el('section', {
@@ -291,6 +293,7 @@ export function mountSettings(ctx) {
         id: uid(),
         name: '',
         description: '',
+        auditMode: 'engineer',
         requirements: '',
         repositories: [],
         contractSources: [],
@@ -385,7 +388,7 @@ export function mountSettings(ctx) {
     const node = el(
       'select',
       { name },
-      el('option', { value: '' }, placeholder),
+      placeholder !== null && el('option', { value: '' }, placeholder),
       options.map((o) =>
         el('option', { value: o.id, disabled: o.disabled }, o.label || o.name || o.id),
       ),
@@ -615,6 +618,25 @@ export function mountSettings(ctx) {
         ...p.runners.map((r, index) => runnerEditor(p, r, index)),
       );
     refreshRunners();
+    const policyHint = el('span', { class: 'settings-help', id: `${prefix}-policy-help` });
+    const describePolicy = () => {
+      policyHint.textContent = p.auditMode === 'strict'
+        ? 'Non-Pass results block proceeding with the audited snapshot until corrected and passed, or an operator exception is recorded.'
+        : 'Findings are advisory. The engineer records the decision and rationale.';
+    };
+    describePolicy();
+    const policySelect = select(
+      'auditMode',
+      p.auditMode || 'engineer',
+      [{ id: 'engineer', label: 'Engineer' }, { id: 'strict', label: 'Strict' }],
+      (mode) => {
+        p.auditMode = mode;
+        describePolicy();
+      },
+      null,
+    );
+    policySelect.setAttribute('aria-label', 'Audit policy');
+    policySelect.setAttribute('aria-describedby', policyHint.id);
     const projectFields = el(
       'section',
       { class: 'setting-section settings-stack' },
@@ -624,6 +646,7 @@ export function mountSettings(ctx) {
         field('Description (optional)', text(p, 'description', 'description')),
       ),
       field('Baseline requirements', text(p, 'requirements', 'requirements', 3)),
+      field('Audit policy', policySelect, policyHint),
       ...hostEditor(p, refreshRunners),
       field(
         'Contract discovery starting points',

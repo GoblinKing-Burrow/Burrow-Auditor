@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { isAbsolute } from 'node:path';
 import { auditPrompt, comparisonPrompt, MAX_PROMPT_LENGTH } from './prompt.mjs';
 import { captureVerdict, originalVerdict } from './verdict.mjs';
+import { auditPolicy } from './policy.mjs';
 
 const CONFIG = 'configuration';
 const PREFIX = 'audit:v2:';
@@ -48,10 +49,11 @@ function authorize(request, mutation) {
 }
 function projectInput(p) {
   const error = 'invalid_configuration';
-  shape(p, ['id', 'name', 'description', 'requirements', 'repositories', 'contractSources', 'targets', 'targetRoot', 'executionHostId', 'runners'], error);
+  shape(p, ['id', 'name', 'description', 'requirements', 'repositories', 'contractSources', 'targets', 'targetRoot', 'executionHostId', 'runners', 'auditMode'], error);
   if (![p.id, p.name, p.targetRoot, p.executionHostId].every(nonblank) || !isAbsolute(p.targetRoot)
     || !Array.isArray(p.runners) || !p.runners.length) throw new RouteError(400, error);
-  const out = { ...p };
+  const out = { ...p, auditMode: p.auditMode ?? 'engineer' };
+  if (p.auditMode !== undefined && !['engineer', 'strict'].includes(p.auditMode)) throw new RouteError(400, error);
   for (const name of ['description', 'requirements']) {
     if (out[name] === undefined) out[name] = '';
     if (typeof out[name] !== 'string') throw new RouteError(400, error);
@@ -73,11 +75,12 @@ function projectInput(p) {
   return out;
 }
 function inputAudit(body) {
-  shape(body, ['requestId', 'projectId', 'subject', 'objective', 'references'], 'invalid_audit_request');
+  shape(body, ['requestId', 'projectId', 'subject', 'objective', 'references', 'snapshot'], 'invalid_audit_request');
   const input = { requestId: body.requestId, projectId: body.projectId, subject: body.subject,
-    objective: body.objective, references: body.references ?? '' };
+    objective: body.objective, references: body.references ?? '',
+    ...(body.snapshot === undefined ? {} : { snapshot: body.snapshot }) };
   if (![input.requestId, input.projectId, input.subject, input.objective].every(nonblank)
-    || typeof input.references !== 'string') throw new RouteError(400, 'invalid_audit_request');
+    || typeof input.references !== 'string' || (input.snapshot !== undefined && typeof input.snapshot !== 'string')) throw new RouteError(400, 'invalid_audit_request');
   return input;
 }
 function requester(caller) {
@@ -107,7 +110,9 @@ function auditVerdict(a) {
   if (verdicts.size === 1 && verdicts.has('pass')) return 'pass';
   return 'inconclusive';
 }
-function publicAudit(a) {
+function auditFinal(a) { return ['completed','partial','failed','cancelled','interrupted'].includes(a.status) && (!a.runs.some(r => !TERMINAL.has(r.status))) && (a.runs.length < 2 || !['pending','running'].includes(a.comparison.status)); }
+function policyFor(a) { return auditPolicy(a, auditVerdict(a), auditFinal(a)); }
+function publicAudit(a, operatorAccess = false) {
   if (a.legacy) return a;
   const { cancellationRequested, wakeRequested, waitRequested, followThroughId, followThroughResult, followThroughCompleted, ...rest } = a;
   const runs = a.runs.map(r => {
@@ -119,7 +124,10 @@ function publicAudit(a) {
     && a.runs.some(r => !isDeepStrictEqual(runVerdict(a, r), runVerdict(a, r, true)))) {
     comparison.verdictInputsOutdated = true;
   }
-  return { ...rest, verdict: auditVerdict(a), runs, comparison };
+  const policy = policyFor(a);
+  return { ...rest, verdict: auditVerdict(a), runs, comparison, ...(policy ? { policy,
+    canRecordException: operatorAccess && policy.mode === 'strict' && policy.state === 'blocked' && nonblank(a.snapshot),
+    canRecordDecision: operatorAccess && auditFinal(a) } : {}) };
 }
 function legacyRecord(a) {
   return { ...a, legacy: true, projectId: null, projectName: 'Legacy audit',
@@ -132,7 +140,8 @@ function summary(a) {
     report: a.report ?? null, historyWarnings: a.historyWarnings, reportComplete: a.reportComplete, agentId: a.agentId };
   return { id: a.id, projectId: a.projectId, projectName: a.projectName, subject: a.subject, status: a.status,
     createdAt: a.createdAt, updatedAt: a.updatedAt, runnerCount: a.runs.length,
-    completedRunnerCount: a.runs.filter(r => TERMINAL.has(r.status)).length, error: a.error, verdict: auditVerdict(a) };
+    completedRunnerCount: a.runs.filter(r => TERMINAL.has(r.status)).length, error: a.error, verdict: auditVerdict(a),
+    ...(a.snapshot === undefined ? {} : { snapshot: a.snapshot }), ...(policyFor(a) ? { policy: policyFor(a) } : {}) };
 }
 function eligible(r, project, catalog) {
   const harness = catalog.harnesses?.find(h => h.id === r.harness);
@@ -223,7 +232,10 @@ export async function activate(context) {
   const set = (key, value) => call(() => settings.set(key, value), 'auditor_settings_write_failed');
   async function configuration() {
     const saved = await get(CONFIG, { revision: 0, projects: [] });
-    if (Array.isArray(saved?.projects) && Number.isSafeInteger(saved.revision)) return saved;
+    if (Array.isArray(saved?.projects) && Number.isSafeInteger(saved.revision)) {
+      if (saved.projects.some(p => p.auditMode !== undefined && !['engineer', 'strict'].includes(p.auditMode))) throw new RouteError(503, 'invalid_auditor_configuration');
+      return { ...saved, projects: saved.projects.map(p => ({ ...p, auditMode: p.auditMode ?? 'engineer' })) };
+    }
     if (saved && Object.hasOwn(saved, 'agentId')) return { revision: saved.revision ?? 0, projects: [], legacy: true };
     throw new RouteError(503, 'invalid_auditor_configuration');
   }
@@ -273,12 +285,12 @@ export async function activate(context) {
     // Return a small locator and terminal fields; reports can be arbitrarily
     // large. Do not copy or clip the originals into a background prompt.
     const result = { auditId: a.id, readTool: 'auditor_read', status: a.status,
-      verdict: auditVerdict(a), comparisonStatus: a.comparison.status, comparisonError: a.comparison.error ?? null };
+      verdict: auditVerdict(a), comparisonStatus: a.comparison.status, comparisonError: a.comparison.error ?? null,
+      ...(a.snapshot === undefined ? {} : { snapshot: a.snapshot }), ...(policyFor(a) ? { policy: policyFor(a) } : {}) };
     if (!a.followThroughResult) { a.followThroughResult = result; await save(a); }
     await context.followThrough.complete({ id: a.followThroughId, result: a.followThroughResult });
     a.followThroughCompleted = true; await save(a);
   }
-  function auditFinal(a) { return ['completed','partial','failed','cancelled','interrupted'].includes(a.status) && (!a.runs.some(r => !TERMINAL.has(r.status))) && (a.runs.length < 2 || !['pending','running'].includes(a.comparison.status)); }
   function applyRun(a, r, job) {
     r.jobId = job.id; r.status = job.status; r.updatedAt = now();
     if (TERMINAL.has(job.status)) {
@@ -425,7 +437,8 @@ export async function activate(context) {
       signal?.throwIfAborted();
       let a = await get(PREFIX + id);
       if (a) {
-        const prior = Object.fromEntries(Object.keys(input).map(k => [k, a[k]]));
+        const prior = Object.fromEntries(['requestId', 'projectId', 'subject', 'objective', 'references',
+          ...(a.snapshot === undefined ? [] : ['snapshot'])].map(k => [k, a[k]]));
         const wasWake = a.wakeRequested ?? Boolean(a.followThroughId && !a.waitRequested);
         if (!isDeepStrictEqual(prior, input) || wasWake !== wake) throw new RouteError(409, 'audit_request_conflict');
         await continueAudit(a); return a;
@@ -434,10 +447,12 @@ export async function activate(context) {
       const config = await configuration();
       const project = config.projects.find(p => p.id === input.projectId);
       if (!project) throw new RouteError(404, 'project_not_found');
+      if (project.auditMode === 'strict' && !nonblank(input.snapshot)) throw new RouteError(400, 'strict_snapshot_required');
       const cat = await catalog([project.executionHostId]);
       const createdAt = now();
       a = { id, ...input, projectName: project.name, project: structuredClone(project), createdAt, updatedAt: createdAt,
         status: 'preparing', requester: identity, cancellationRequested: false, error: null, verdictVersion: 1,
+        policyVersion: 1, decisions: [], exception: null,
         runs: project.runners.map(r => ({ id: r.id, name: r.name, harness: r.harness, connectionId: r.connectionId,
           model: r.model, reasoningEffort: r.reasoningEffort ?? null, jobId: null, status: 'preparing', report: null,
           evidence: [], blockers: [], warnings: [], error: null, createdAt, updatedAt: createdAt, submissionAttempted: false })),
@@ -465,7 +480,7 @@ export async function activate(context) {
       const a = await record(id);
       if (!auditVisible(a, agentId)) throw new RouteError(404, 'audit_not_found');
       if (a.legacy) return a;
-      await continueAudit(a); return publicAudit(a);
+      await continueAudit(a); return publicAudit(a, agentId === null);
     });
   }
   async function cancel(id, signal, agentId = null) {
@@ -478,7 +493,50 @@ export async function activate(context) {
       const newlyRequested = ongoing && !a.cancellationRequested;
       if (newlyRequested) { a.cancellationRequested = true; await save(a); }
       if (a.cancellationRequested) await continueAudit(a);
-      return { audit: publicAudit(a), cancellationRequested: newlyRequested };
+      return { audit: publicAudit(a, agentId === null), cancellationRequested: newlyRequested };
+    });
+  }
+  async function decide(body, who, signal) {
+    shape(body, ['id', 'requestId', 'action', 'rationale'], 'invalid_decision_request');
+    if (!nonblank(body.requestId) || !nonblank(body.rationale) || !['correct', 'reaudit', 'proceed'].includes(body.action)) throw new RouteError(400, 'invalid_decision_request');
+    return locked(body.id, async () => {
+      signal?.throwIfAborted();
+      const a = await record(body.id);
+      if (!auditVisible(a, who.type === 'operator' ? null : who.agentId)) throw new RouteError(404, 'audit_not_found');
+      if (a.legacy || a.policyVersion !== 1) throw new RouteError(409, 'historical_audit_read_only');
+      const previous = a.decisions.find(d => (d.requester?.type ?? 'agent') === who.type
+        && (who.type === 'operator' || d.agentId === who.agentId) && d.requestId === body.requestId);
+      if (previous) {
+        if (previous.action !== body.action || previous.rationale !== body.rationale) throw new RouteError(409, 'audit_decision_conflict');
+        return publicAudit(a, who.type === 'operator');
+      }
+      await continueAudit(a);
+      if (!auditFinal(a)) throw new RouteError(409, 'audit_not_terminal');
+      if (body.action === 'proceed' && !policyFor(a).mayProceed) throw new RouteError(409, 'strict_audit_blocked');
+      a.decisions.push({ requestId: body.requestId, action: body.action, rationale: body.rationale,
+        requester: who, ...(who.type === 'agent' ? { agentId: who.agentId } : {}), createdAt: now(), ...(a.snapshot === undefined ? {} : { snapshot: a.snapshot }) });
+      signal?.throwIfAborted(); await save(a);
+      return publicAudit(a, who.type === 'operator');
+    });
+  }
+  async function exception(body, signal) {
+    shape(body, ['id', 'reason'], 'invalid_exception_request');
+    if (!nonblank(body.reason)) throw new RouteError(400, 'invalid_exception_request');
+    return locked(body.id, async () => {
+      signal?.throwIfAborted();
+      const a = await record(body.id);
+      if (a.legacy || a.policyVersion !== 1) throw new RouteError(409, 'historical_audit_read_only');
+      if (a.exception) {
+        if (a.exception.reason !== body.reason) throw new RouteError(409, 'audit_exception_conflict');
+        return publicAudit(a, true);
+      }
+      await continueAudit(a);
+      if (!auditFinal(a)) throw new RouteError(409, 'audit_not_terminal');
+      if (policyFor(a).state !== 'blocked' || !nonblank(a.snapshot)) throw new RouteError(409, 'audit_exception_not_applicable');
+      a.exception = { auditId: a.id, snapshot: a.snapshot, reason: body.reason, createdAt: now(),
+        requester: { type: 'operator' }, verdict: auditVerdict(a) };
+      signal?.throwIfAborted(); await save(a);
+      return publicAudit(a, true);
     });
   }
   function route(method, path, fn) {
@@ -504,6 +562,11 @@ export async function activate(context) {
     if (new Set(projects.map(p => p.id)).size !== projects.length) throw new RouteError(400, 'invalid_configuration');
     const previous = await configuration();
     if (previous.revision !== body.revision) throw new RouteError(409, 'configuration_conflict');
+    // Older clients do not know this optional field. Omission on an existing
+    // project preserves its saved policy; only an explicit choice changes it.
+    for (const [i, project] of projects.entries()) if (body.projects[i].auditMode === undefined) {
+      project.auditMode = previous.projects.find(p => p.id === project.id)?.auditMode ?? 'engineer';
+    }
     const cat = await catalog(projects.map(p => p.executionHostId));
     for (const p of projects) for (const r of p.runners) {
       const model = cat.harnesses.find(h => h.id === r.harness)?.connections?.find(c => c.id === r.connectionId)?.models?.find(m => m.id === r.model);
@@ -515,24 +578,27 @@ export async function activate(context) {
     signal?.throwIfAborted(); await set(CONFIG, next);
     return ok(200, { configuration: next, catalog: cat, timezone: await zone() });
   }));
-  route('post', '/audits', async ({ body }, signal) => ok(202, { audit: publicAudit(await submit(inputAudit(body), { type: 'operator' }, signal)) }));
+  route('post', '/audits', async ({ body }, signal) => ok(202, { audit: publicAudit(await submit(inputAudit(body), { type: 'operator' }, signal), true) }));
   route('get', '/audits', async ({ query }, signal) => ok(200, await list(query, signal)));
   route('get', '/audit', async ({ query }, signal) => { shape(query ?? {}, ['id'], 'invalid_audit_query'); return ok(200, { audit: await read(query?.id, signal), timezone: await zone() }); });
   route('post', '/cancel', async ({ body }, signal) => { shape(body, ['id'], 'invalid_cancel_request'); return ok(200, await cancel(body.id, signal)); });
+
+  route('post', '/decision', async ({ body }, signal) => ok(200, { audit: await decide(body, { type: 'operator' }, signal) }));
+  route('post', '/exception', async ({ body }, signal) => ok(200, { audit: await exception(body, signal) }));
 
   const specs = [
     ['auditor_projects', { type: 'object', properties: {}, additionalProperties: false }, async body => {
       shape(body, [], 'invalid_tool_arguments');
       const c = await configuration(), cat = await catalog(c.projects.map(p => p.executionHostId));
-      return { projects: c.projects.map(p => ({ id: p.id, name: p.name, runners: p.runners.map(r => ({
+      return { projects: c.projects.map(p => ({ id: p.id, name: p.name, auditMode: p.auditMode, runners: p.runners.map(r => ({
         id: r.id, harness: r.harness, eligible: eligible(r, p, cat) === null, error: eligible(r, p, cat) })) })) };
     }],
     ['auditor_submit', { type: 'object', required: ['requestId', 'projectId', 'subject', 'objective'], properties: {
       requestId: { type: 'string' }, projectId: { type: 'string' }, subject: { type: 'string' },
-      objective: { type: 'string' }, references: { type: 'string' }, wake: { type: 'boolean',
+      objective: { type: 'string' }, references: { type: 'string' }, snapshot: { type: 'string', description: 'Exact immutable snapshot or inspection reference. Required by Strict projects; a PASS covers only this snapshot, not later changes.' }, wake: { type: 'boolean',
         description: 'True for a standalone audit report the operator requested. Default false: a returned waitReceiptId can be used with native mod_wait when continued work depends on the result.' } }, additionalProperties: false },
     async (body, who, signal, caller) => {
-      shape(body, ['requestId', 'projectId', 'subject', 'objective', 'references', 'wake'], 'invalid_audit_request');
+      shape(body, ['requestId', 'projectId', 'subject', 'objective', 'references', 'snapshot', 'wake'], 'invalid_audit_request');
       const { wake = false, ...auditInput } = body;
       if (typeof wake !== 'boolean') throw new RouteError(400, 'invalid_audit_request');
       const register = caller.followThroughOrigin && context.followThrough?.register
@@ -548,10 +614,15 @@ export async function activate(context) {
     (body, who, signal) => list(body, signal, who.agentId)],
     ['auditor_cancel', { type: 'object', required: ['id'], properties: { id: { type: 'string' } }, additionalProperties: false },
     (body, who, signal) => { shape(body, ['id'], 'invalid_cancel_request'); return cancel(body.id, signal, who.agentId); }],
+    ['auditor_decide', { type: 'object', required: ['id', 'requestId', 'action', 'rationale'], properties: {
+      id: { type: 'string' }, requestId: { type: 'string' }, action: { type: 'string', enum: ['correct', 'reaudit', 'proceed'] },
+      rationale: { type: 'string' } }, additionalProperties: false },
+    (body, who, signal) => decide(body, who, signal).then(audit => ({ audit }))],
   ];
   for (const [name, inputSchema, handler] of specs) context.tools?.register({ name, description: name === 'auditor_submit'
-      ? 'Dispatch independent auditors when an inspection is requested or useful. Reports and verdicts are evidence for the agent to evaluate under the operator’s requirements, not mandatory approval or instructions to repair or re-audit. With wake omitted, the returned waitReceiptId supports mod_wait when continued work needs the result; save the original scope and next decision. Set wake:true for a standalone audit report the operator asked for. Result delivery does not choose review or release policy.'
-      : `Burrow Auditor: ${name.replaceAll('_', ' ')}`,
+      ? 'Dispatch independent auditors when an inspection is requested or useful. Reports and verdicts are evidence for the agent to evaluate under the operator’s requirements. Project policy is frozen at submission: Engineer is advisory (record decisions and rationale with auditor_decide); Strict requires a subsequent PASS on the exact corrected snapshot before proceeding after a non-PASS, unless the operator records an exception. Strict does not require audits for every task and does not restrict Core tools. With wake omitted, the returned waitReceiptId supports mod_wait when continued work needs the result; save the original scope and next decision. Set wake:true for a standalone audit report the operator asked for. Result delivery does not choose review or release policy.'
+      : name === 'auditor_decide' ? 'Record the engineer’s action and rationale on an owned terminal audit. Engineer findings are advisory; proceeding on blocked Strict work is rejected. Only the operator can authorize an exception through the operator interface. This is a decision record, not a tool or release permission.'
+        : `Burrow Auditor: ${name.replaceAll('_', ' ')}`,
     inputSchema, availability: 'mod-authorized', async handler(args, caller) {
       try {
         const who = requester(caller), signal = caller.signal;

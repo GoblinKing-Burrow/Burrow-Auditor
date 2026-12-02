@@ -68,6 +68,7 @@ export function configurationResponse(data) {
           p &&
           typeof p.id === 'string' &&
           typeof p.name === 'string' &&
+          (p.auditMode === undefined || ['engineer', 'strict'].includes(p.auditMode)) &&
           ['description', 'requirements', 'targetRoot', 'executionHostId'].every(
             (k) => typeof p[k] === 'string',
           ) &&
@@ -139,7 +140,27 @@ export function auditResponse(audit, detail = false) {
       typeof audit.subject === 'string' &&
       Object.hasOwn(states, audit.status),
   );
+  if (audit.policy !== undefined) {
+    const p = audit.policy;
+    assert(p && ['engineer', 'strict'].includes(p.mode) &&
+      ['advisory', 'pending', 'blocked', 'passed', 'exception'].includes(p.state) &&
+      typeof p.mayProceed === 'boolean' && typeof p.reason === 'string');
+  }
+  assert(audit.snapshot === undefined || typeof audit.snapshot === 'string');
+  assert(audit.canRecordException === undefined || typeof audit.canRecordException === 'boolean');
+  assert(audit.canRecordDecision === undefined || typeof audit.canRecordDecision === 'boolean');
   if (detail) {
+    assert(audit.exception === undefined || audit.exception === null ||
+      (typeof audit.exception.reason === 'string' && typeof audit.exception.createdAt === 'string'));
+    assert(audit.decisions === undefined || (Array.isArray(audit.decisions) &&
+      audit.decisions.every((d) => d && ['correct', 'reaudit', 'proceed'].includes(d.action) &&
+        ['rationale', 'createdAt'].every((key) => typeof d[key] === 'string') &&
+        (d.agentId === undefined || typeof d.agentId === 'string') &&
+        (d.requestId === undefined || typeof d.requestId === 'string') &&
+        (d.snapshot === undefined || typeof d.snapshot === 'string') &&
+        (d.requester === undefined ? typeof d.agentId === 'string' :
+          d.requester && (d.requester.type === 'operator' ||
+            (d.requester.type === 'agent' && typeof d.requester.agentId === 'string' && Boolean(d.requester.agentId.trim())))))));
     if (audit.legacy) assert(audit.report == null || typeof audit.report === 'string');
     else
       assert(

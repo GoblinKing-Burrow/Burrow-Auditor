@@ -28,7 +28,7 @@ Project baseline (operator-configured, not claims supplied in this request): ${a
 If the subject involves UI, inspect the actual rendered interface in an available browser when feasible; report explicitly if you could only review code, screenshots, or claims. Independently discover authoritative current contracts and operator requirements beyond configured starting points.
 Configured source starting points: ${JSON.stringify(audit.project.contractSources)}
 Repositories and targets: ${JSON.stringify({ repositories: audit.project.repositories, targets: audit.project.targets, root: audit.project.targetRoot })}
-Subject: ${audit.subject}
+${audit.policyVersion === 1 ? `Submitted snapshot / inspection reference: ${audit.snapshot === undefined ? 'Not supplied' : audit.snapshot}\nIndependently verify the exact submitted snapshot and scope. A PASS covers only the inspected snapshot, never later changes. If a required snapshot cannot be established or inspected, report INCONCLUSIVE rather than assuming its identity.\n` : ''}Subject: ${audit.subject}
 Objective: ${audit.objective}
 References: ${audit.references}
 Runner: ${runner.harness} / ${runner.model}`;

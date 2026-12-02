@@ -10,6 +10,9 @@ import {
   stamp,
   assert,
 } from './shared.js';
+import { exceptionDialog } from './exception-dialog.js';
+import { decisionDialog, decisionLabels } from './decision-dialog.js';
+const policyStates = { advisory: 'Advisory', pending: 'Pending', blocked: 'Blocked', passed: 'Passed', exception: 'Operator exception' };
 const verdictLabels = new Map([
   ['pass', 'Pass'],
   ['fail', 'Fail'],
@@ -83,6 +86,114 @@ export function mountArchive(context) {
     );
   }
   const current = () => records.get(selectedId);
+  let policyScope = '';
+  function beginPolicyWrite(audit) {
+    if (!alive() || actionBusy || detailBusy || audit.id !== selectedId ||
+      current()?.snapshot !== audit.snapshot) return false;
+    policyScope = key();
+    actionBusy = true;
+    // Reads started before a write cannot replace its durable receipt.
+    listRequest?.abort();
+    detailRequest?.abort();
+    listEpoch++;
+    detailEpoch++;
+    listBusy = false;
+    detailBusy = false;
+    detailFailure = '';
+    feedback = '';
+    listPaint();
+    detailPaint();
+    return true;
+  }
+  function finishedPolicyWrite() {
+    actionBusy = false;
+    if (!alive()) return;
+    listPaint();
+    detailPaint();
+    if (policyScope !== key()) void load();
+    else if (!doc.querySelector('.ba-exception-dialog[open], .ba-decision-dialog[open]'))
+      pane.querySelector('h2')?.focus({ preventScroll: true });
+  }
+  function dismissedPolicyDialog(selector) {
+    if (alive()) (pane.querySelector(selector) || pane.querySelector('h2'))?.focus({ preventScroll: true });
+  }
+  function recordedPolicyWrite(audit, message) {
+    if (!alive() || policyScope !== key()) return;
+    records.set(audit.id, audit);
+    const at = rows.findIndex((a) => a.id === audit.id);
+    if (at >= 0) rows[at] = { ...rows[at], ...audit };
+    if (selectedId === audit.id) {
+      detailFailure = '';
+      feedback = message;
+      listPaint();
+      detailPaint();
+      // The modal is closed before this callback, so the reader is no longer inert.
+      pane.querySelector('h2')?.focus({ preventScroll: true });
+    }
+  }
+  const modalContext = {
+    doc, api, signal: lifetime.signal, begin: beginPolicyWrite,
+    finished: finishedPolicyWrite,
+  };
+  const exception = exceptionDialog({
+    ...modalContext,
+    dismissed: () => dismissedPolicyDialog('.ba-policy button'),
+    recorded(audit) {
+      recordedPolicyWrite(audit, 'Operator exception recorded for this audit and snapshot. The verdict is unchanged.');
+    },
+  });
+  const decision = decisionDialog({
+    ...modalContext,
+    dismissed: () => dismissedPolicyDialog('.ba-decisions button'),
+    recorded(audit) {
+      recordedPolicyWrite(audit, 'Decision recorded. The audit policy, verdict and original reports are unchanged.');
+    },
+  });
+  function policyView(audit) {
+    const p = audit.policy;
+    if (!p) return;
+    return el('span', { class: 'ba-policy-label', 'data-policy-state': p.state },
+      'Policy: ',
+      el('strong', {}, `${p.mode === 'strict' ? 'Strict' : 'Engineer'} · ${policyStates[p.state]}`),
+    );
+  }
+  function policyDetail(audit) {
+    if (!audit.policy) return;
+    const canRecord = audit.canRecordException === true && !active(audit) &&
+      audit.policy.mode === 'strict' && audit.policy.state === 'blocked' && audit.snapshot?.trim();
+    let record;
+    if (canRecord)
+      record = button('Record exception', () => exception.open(audit, record), {
+        disabled: detailBusy || listBusy || actionBusy || Boolean(detailFailure),
+      });
+    return el('section', { class: 'ba-policy', 'aria-label': 'Audit policy', 'data-policy-state': audit.policy.state },
+      el('div', { class: 'ba-heading' }, policyView(audit), record),
+      audit.policy.reason && help(audit.policy.reason),
+      audit.snapshot && el('p', { class: 'ba-message ba-source-text' },
+        el('strong', {}, 'Snapshot / reference: '), audit.snapshot),
+      audit.exception && el('div', { class: 'ba-exception-record' },
+        el('p', { class: 'ba-message' }, el('strong', {}, 'Exception reason: '), audit.exception.reason),
+        help(`Recorded ${stamp(audit.exception.createdAt)}`),
+      ),
+    );
+  }
+  function decisionsView(audit) {
+    const canRecord = audit.canRecordDecision === true && !active(audit) && audit.policy;
+    if (!audit.decisions?.length && !canRecord) return;
+    let record;
+    if (canRecord)
+      record = button('Record decision', () => decision.open(audit, record), {
+        disabled: detailBusy || listBusy || actionBusy || Boolean(detailFailure),
+      });
+    return el('section', { class: 'ba-decisions', 'aria-label': 'Audit decisions' },
+      el('div', { class: 'ba-heading' }, el('h3', {}, 'Decisions'), record),
+      Boolean(audit.decisions?.length) && el('ol', {}, audit.decisions.map((d) => el('li', {},
+        el('p', { class: 'ba-message' }, el('strong', {}, decisionLabels[d.action] || d.action)),
+        el('p', { class: 'ba-message ba-source-text' }, d.rationale),
+        help([d.requester?.type === 'operator' ? 'Operator' : d.requester?.agentId || d.agentId, stamp(d.createdAt)].filter(Boolean).join(' · ')),
+      ))),
+    );
+  }
   const visible = () => {
     const search = (ctx.filters?.search || '').trim().toLocaleLowerCase();
     return rows.filter(
@@ -154,6 +265,7 @@ export function mountArchive(context) {
                   {},
                   `${a.completedRunnerCount || 0}/${a.runnerCount || 0} runners finished`,
                 ),
+              !a.legacy && a.policy && el('p', {}, policyView(a)),
             ),
           ],
           () => void choose(a.id),
@@ -215,7 +327,7 @@ export function mountArchive(context) {
     listing.scrollTop = scroll;
   }
   async function load(more = false) {
-    if (!alive() || (more && (actionBusy || listBusy || !hasMore || !cursor))) return;
+    if (!alive() || actionBusy || (more && (listBusy || !hasMore || !cursor))) return;
     listRequest?.abort();
     const controller = (listRequest = new AbortController()),
       epoch = ++listEpoch,
@@ -223,6 +335,7 @@ export function mountArchive(context) {
     listBusy = true;
     listFailure = '';
     listPaint();
+    detailPaint();
     const params = new URLSearchParams({ limit: '30' });
     for (const [k, v] of Object.entries(filter())) if (v) params.set(k, v);
     if (more) params.set('cursor', cursor);
@@ -498,6 +611,7 @@ export function mountArchive(context) {
           el('span', { class: 'ba-muted' }, 'Runners returned both Pass and Fail.'),
       ),
     );
+    if (!a.legacy) body.append(...[policyDetail(a), decisionsView(a)].filter(Boolean));
     if (feedback) body.append(el('p', { class: 'ba-message', role: 'status' }, feedback));
     if (a.error) body.append(alert(a.error));
     if (a.legacy) {
@@ -540,6 +654,7 @@ export function mountArchive(context) {
                   subject: a.subject,
                   objective: a.objective,
                   references: a.references,
+                  ...(a.snapshot === undefined ? {} : { snapshot: a.snapshot }),
                 }),
               { disabled: detailBusy || actionBusy },
             ),
@@ -634,6 +749,8 @@ export function mountArchive(context) {
         ]
       : [
           ['Objective', a.objective],
+          ['Snapshot / reference', a.snapshot],
+          ['Audit policy', a.policy ? `${a.policy.mode === 'strict' ? 'Strict' : 'Engineer'} (frozen for this audit)` : 'Not retained'],
           ['References', a.references],
           ['Project requirements', project.requirements],
           ['Repositories', project.repositories?.join('\n')],
@@ -668,6 +785,8 @@ export function mountArchive(context) {
     ctx = { ...next, filters: { ...next.filters } };
     if (timezone) header();
     if (previous !== key()) {
+      exception.discard();
+      decision.discard();
       listRequest?.abort();
       detailRequest?.abort();
       listEpoch++;
@@ -717,6 +836,8 @@ export function mountArchive(context) {
     update,
     unmount() {
       lifetime.abort();
+      exception.dispose();
+      decision.dispose();
       listRequest?.abort();
       detailRequest?.abort();
       listEpoch++;
