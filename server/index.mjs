@@ -332,7 +332,7 @@ export async function activate(context) {
     // its old inputs. Fresh comparisons use the repaired verdict projection.
     const captureVersion = a.comparison.status === 'pending' ? 2 : a.comparison.captureVersion;
     const original = a.verdictVersion === 1 && captureVersion !== 2;
-    const task = comparisonPrompt(a.verdictVersion === 1 ? { ...a, runs: a.runs.map(r => ({ ...r, ...runVerdict(a, r, original) })) } : a, reports);
+    const task = comparisonPrompt(a.verdictVersion === 1 ? { ...a, runs: a.runs.map(r => ({ ...r, ...runVerdict(a, r, original) })) } : a, reports, runner);
     if (task.length > MAX_PROMPT_LENGTH) {
       a.comparison.status = 'failed'; a.comparison.error = 'comparison_prompt_too_large'; await save(a); return;
     }
@@ -451,7 +451,7 @@ export async function activate(context) {
       const cat = await catalog([project.executionHostId]);
       const createdAt = now();
       a = { id, ...input, projectName: project.name, project: structuredClone(project), createdAt, updatedAt: createdAt,
-        status: 'preparing', requester: identity, cancellationRequested: false, error: null, verdictVersion: 1,
+        status: 'preparing', requester: identity, cancellationRequested: false, error: null, verdictVersion: 1, reportDeliveryVersion: 1,
         policyVersion: 1, decisions: [], exception: null,
         runs: project.runners.map(r => ({ id: r.id, name: r.name, harness: r.harness, connectionId: r.connectionId,
           model: r.model, reasoningEffort: r.reasoningEffort ?? null, jobId: null, status: 'preparing', report: null,
