@@ -740,6 +740,8 @@ export function mountArchive(context) {
       );
     }
     const project = a.project || {};
+    if (a.threadEvidence === 'incomplete' || a.runs?.some(r => r.error === 'calling_thread_evidence_incomplete'))
+      body.append(el('p', { class: 'ba-message' }, 'Calling-thread evidence incomplete: original operator directions may not have been available to every reviewer.'));
     const facts = a.legacy
       ? [
           ['Original request', a.request],

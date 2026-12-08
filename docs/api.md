@@ -50,3 +50,30 @@ Operator HTTP `POST /exception` body `{id,reason}` returns200 `{ok:true,audit}`.
 New follow-through terminal payloads include `policy` and supplied `snapshot` alongside audit locator/status/verdict/comparison fields. Already-delivered or uncertain historical completion payloads are never rewritten/replayed. Operator exceptions and engineer decisions are read in Archive/ordinary reads, not unsolicited second wakes. Mode changes apply only to future admissions and cannot change an existing audit by idempotent replay. A retry must retain the exact snapshot field, including its presence; omission or change409 `audit_request_conflict`.
 
 Operator HTTP `POST /decision` has the same `{id,requestId,action,rationale}` payload and action/terminal/idempotency rules as `auditor_decide`, but uses existing operator authorization, can access manual as well as agent-owned audits, and records `requester:{type:'operator'}`. This completes the manual Engineer rationale workflow; ordinary agent tools remain owner-scoped. Operator and agent decision keys are separated. Blocked Strict still rejects proceed; Record exception remains a distinct explicit operator action.
+
+### Proposed Core contract: calling-thread evidence (not an HTTP or tool input)
+
+On `auditor_submit`, Core may set `caller.callingThreadEvidenceRef: string`
+(nonblank, at most 4096 UTF-16 code units). It attests to a read-only,
+immutable, authorized view of the actual calling thread through that call,
+not a live session locator or an agent-supplied transcript. Core owns capture,
+access control, redaction, retention and provenance. Omit the field when the
+joint capture/dispatch contract is unsupported or no view can be supplied.
+Auditor stores the opaque value unchanged in the private audit record before
+submitting work. Replay uses the admitted record, never a later thread view.
+
+`context.minions.submit` accepts the optional top-level string
+`callingThreadEvidenceRef` on independent jobs only. Include it in Core's
+exact-input idempotency check. Validate ownership and scope; expose the view
+only to the selected job, preserving message roles, order and gaps. Do not
+expose the handle to models, prompts, reports, logs, API clients or comparison
+jobs. If the harness cannot deliver this view, reject before acceptance with
+`mod_calling_thread_evidence_unavailable`; never silently ignore the field.
+A lost acknowledgement must replay the same job and evidence. Core must retain
+the view across restart/retry and for the life of the review.
+
+New agent details report `threadEvidence: referenced | incomplete` (reference
+at admission, not proof of inspection). Rejected delivery is separately marked
+`calling_thread_evidence_incomplete` on the run. Without a reference reviewers
+can still inspect other sources and must report material gaps. Manual and old
+records do not acquire a thread reference, flag, or changed recovery task.

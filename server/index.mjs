@@ -114,7 +114,7 @@ function auditFinal(a) { return ['completed','partial','failed','cancelled','int
 function policyFor(a) { return auditPolicy(a, auditVerdict(a), auditFinal(a)); }
 function publicAudit(a, operatorAccess = false) {
   if (a.legacy) return a;
-  const { cancellationRequested, wakeRequested, waitRequested, followThroughId, followThroughResult, followThroughCompleted, ...rest } = a;
+  const { callingThreadEvidenceRef, cancellationRequested, wakeRequested, waitRequested, followThroughId, followThroughResult, followThroughCompleted, ...rest } = a;
   const runs = a.runs.map(r => {
     const { submissionAttempted, ...publicRun } = r;
     return { ...publicRun, ...runVerdict(a, r) };
@@ -305,11 +305,15 @@ export async function activate(context) {
     if (task.length > MAX_PROMPT_LENGTH) { r.status = 'failed'; r.error = 'audit_prompt_too_large'; await save(a); return; }
     if (!r.submissionAttempted) { r.submissionAttempted = true; await save(a); }
     try {
-      const result = await call(() => minions.submit(argsFor(a, r, task, `auditor:${a.id}:${r.id}`)), 'minion_submit_failed');
+      const args = argsFor(a, r, task, `auditor:${a.id}:${r.id}`);
+      if (a.callingThreadEvidenceRef) args.callingThreadEvidenceRef = a.callingThreadEvidenceRef;
+      const result = await call(() => minions.submit(args), 'minion_submit_failed');
       applyRun(a, r, jobReceipt(result)); await save(a);
     } catch (e) {
       r.error = safeCode(e, 'minion_submit_failed');
-      if (permanentAdmissionFailure(r.error)) r.status = 'failed';
+      if (a.callingThreadEvidenceRef && ['mod_calling_thread_evidence_unavailable', 'mod_capability_input_invalid'].includes(r.error)) {
+        r.error = 'calling_thread_evidence_incomplete'; r.status = 'failed';
+      } else if (permanentAdmissionFailure(r.error)) r.status = 'failed';
       await save(a);
     }
   }
@@ -430,7 +434,7 @@ export async function activate(context) {
       nextCursor: filtered.length > limit ? Buffer.from(JSON.stringify({ v: 1, projectId, date, timezone, ...(agentId === null ? {} : { agentId }),
         createdAt: last.createdAt, id: last.id })).toString('base64url') : null, timezone };
   }
-  async function submit(input, identity, signal, { wake = false, register = null } = {}) {
+  async function submit(input, identity, signal, { wake = false, register = null, callingThreadEvidenceRef } = {}) {
     const owner = identity.type === 'agent' ? [identity.type, identity.agentId, identity.sessionId ?? ''] : ['operator'];
     const id = createHash('sha256').update(JSON.stringify([owner, input.requestId])).digest('hex');
     return locked(id, async () => {
@@ -457,6 +461,11 @@ export async function activate(context) {
           model: r.model, reasoningEffort: r.reasoningEffort ?? null, jobId: null, status: 'preparing', report: null,
           evidence: [], blockers: [], warnings: [], error: null, createdAt, updatedAt: createdAt, submissionAttempted: false })),
         comparison: { status: project.runners.length === 1 ? 'not_applicable' : 'pending', report: null, error: null, jobId: null, runnerId: null } };
+      if (identity.type === 'agent') {
+        const valid = nonblank(callingThreadEvidenceRef) && callingThreadEvidenceRef.length <= 4096;
+        a.threadEvidence = valid ? 'referenced' : 'incomplete';
+        if (valid) a.callingThreadEvidenceRef = callingThreadEvidenceRef;
+      }
       for (const r of a.runs) {
         const reason = eligible(r, project, cat);
         if (reason) { r.status = 'failed'; r.error = reason; }
@@ -603,7 +612,7 @@ export async function activate(context) {
       if (typeof wake !== 'boolean') throw new RouteError(400, 'invalid_audit_request');
       const register = caller.followThroughOrigin && context.followThrough?.register
         ? request => context.followThrough.register(request) : null;
-      const result = await submit(inputAudit(auditInput), who, signal, { wake, register });
+      const result = await submit(inputAudit(auditInput), who, signal, { wake, register, callingThreadEvidenceRef: caller.callingThreadEvidenceRef });
       const waitReceiptId = result.waitRequested && register && result.requester.runId === who.runId ? result.followThroughId : null;
       return { audit: publicAudit(result), ...(!wake ? (waitReceiptId ? { waitReceiptId } : { waitUnavailable: 'audit_wait_source_unavailable' }) : {}) };
     }],
