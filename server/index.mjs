@@ -112,6 +112,9 @@ function auditVerdict(a) {
 }
 function auditFinal(a) { return ['completed','partial','failed','cancelled','interrupted'].includes(a.status) && (!a.runs.some(r => !TERMINAL.has(r.status))) && (a.runs.length < 2 || !['pending','running'].includes(a.comparison.status)); }
 function policyFor(a) { return auditPolicy(a, auditVerdict(a), auditFinal(a)); }
+function notification(a) {
+  return a.followThroughId ? { notificationStatus: a.followThroughCompleted ? 'completed' : 'pending' } : {};
+}
 function publicAudit(a, operatorAccess = false) {
   if (a.legacy) return a;
   const { callingThreadEvidenceRef, cancellationRequested, wakeRequested, waitRequested, followThroughId, followThroughResult, followThroughCompleted, ...rest } = a;
@@ -125,7 +128,7 @@ function publicAudit(a, operatorAccess = false) {
     comparison.verdictInputsOutdated = true;
   }
   const policy = policyFor(a);
-  return { ...rest, verdict: auditVerdict(a), runs, comparison, ...(policy ? { policy,
+  return { ...rest, ...notification(a), verdict: auditVerdict(a), runs, comparison, ...(policy ? { policy,
     canRecordException: operatorAccess && policy.mode === 'strict' && policy.state === 'blocked' && nonblank(a.snapshot),
     canRecordDecision: operatorAccess && auditFinal(a) } : {}) };
 }
@@ -140,7 +143,7 @@ function summary(a) {
     report: a.report ?? null, historyWarnings: a.historyWarnings, reportComplete: a.reportComplete, agentId: a.agentId };
   return { id: a.id, projectId: a.projectId, projectName: a.projectName, subject: a.subject, status: a.status,
     createdAt: a.createdAt, updatedAt: a.updatedAt, runnerCount: a.runs.length,
-    completedRunnerCount: a.runs.filter(r => TERMINAL.has(r.status)).length, error: a.error, verdict: auditVerdict(a),
+    completedRunnerCount: a.runs.filter(r => TERMINAL.has(r.status)).length, error: a.error, verdict: auditVerdict(a), ...notification(a),
     ...(a.snapshot === undefined ? {} : { snapshot: a.snapshot }), ...(policyFor(a) ? { policy: policyFor(a) } : {}) };
 }
 function eligible(r, project, catalog) {
@@ -287,8 +290,15 @@ export async function activate(context) {
     const result = { auditId: a.id, readTool: 'auditor_read', status: a.status,
       verdict: auditVerdict(a), comparisonStatus: a.comparison.status, comparisonError: a.comparison.error ?? null,
       ...(a.snapshot === undefined ? {} : { snapshot: a.snapshot }), ...(policyFor(a) ? { policy: policyFor(a) } : {}) };
-    if (!a.followThroughResult) { a.followThroughResult = result; await save(a); }
-    await context.followThrough.complete({ id: a.followThroughId, result: a.followThroughResult });
+    if (!a.followThroughResult) {
+      // Bound only a new notification, before freezing it. A historical frozen
+      // payload may already have been accepted despite a missing acknowledgement.
+      a.followThroughResult = Buffer.byteLength(JSON.stringify(result), 'utf8') > 64000
+        ? { auditId: a.id, readTool: 'auditor_read', status: a.status, verdict: auditVerdict(a) } : result;
+      await save(a);
+    }
+    try { await context.followThrough.complete({ id: a.followThroughId, result: a.followThroughResult }); }
+    catch { return true; } // Delivery retries must not hide durable reports or abort activation.
     a.followThroughCompleted = true; await save(a);
   }
   function applyRun(a, r, job) {
@@ -419,7 +429,13 @@ export async function activate(context) {
     const timezone = await zone();
     const { projectId, date, limit, after } = pageInput(query, timezone, agentId);
     const names = await auditInventory(signal);
-    const records = await Promise.all(names.map(name => get(name)));
+    const records = [], batchSize = 8;
+    for (let i = 0; i < names.length; i += batchSize) {
+      signal?.throwIfAborted();
+      const batch = await Promise.allSettled(names.slice(i, i + batchSize).map(name => get(name)));
+      for (const read of batch) if (read.status === 'fulfilled') records.push(read.value);
+    }
+    signal?.throwIfAborted();
     if (records.some(a => !a || typeof a.id !== 'string' || !/^[a-f0-9]{64}$/.test(a.id)
       || typeof a.createdAt !== 'string' || !Number.isFinite(Date.parse(a.createdAt))
       || typeof a.updatedAt !== 'string' || !Number.isFinite(Date.parse(a.updatedAt)))) {
@@ -430,7 +446,7 @@ export async function activate(context) {
     const filtered = after ? entries.filter(a => sortRecords(a, after) > 0) : entries;
     const selected = filtered.slice(0, limit);
     const last = selected.at(-1);
-    return { audits: selected.map(summary), hasMore: filtered.length > limit,
+    return { inventoryIncomplete: records.length !== names.length, audits: selected.map(summary), hasMore: filtered.length > limit,
       nextCursor: filtered.length > limit ? Buffer.from(JSON.stringify({ v: 1, projectId, date, timezone, ...(agentId === null ? {} : { agentId }),
         createdAt: last.createdAt, id: last.id })).toString('base64url') : null, timezone };
   }
@@ -640,9 +656,15 @@ export async function activate(context) {
       }
       catch (e) { return { ok: false, error: e instanceof RouteError ? e.message : 'auditor_unavailable' }; }
     } });
-  async function advance(id, jobId, scheduleRetry = true) {
+  async function advance(id, jobId, scheduleRetry = true, onReadFailure) {
     return locked(id, async () => {
-      const a = await get(PREFIX + id);
+      let a;
+      try { a = await get(PREFIX + id); }
+      catch (error) {
+        if (!onReadFailure) throw error;
+        onReadFailure(PREFIX + id);
+        return false;
+      }
       if (!a) { active.delete(id); return false; }
       updateActive(a);
       if (!isPending(a)) return false;
@@ -652,9 +674,10 @@ export async function activate(context) {
     });
   }
   async function continueAudit(a, scheduleRetry = true) {
-    try { await reconcile(a); await completeFollowThrough(a); }
+    let deliveryPending;
+    try { await reconcile(a); deliveryPending = await completeFollowThrough(a); }
     catch (error) { if (scheduleRetry) retry(a.id); throw error; }
-    const failedOperation = a.runs.some(r => !TERMINAL.has(r.status) && r.error)
+    const failedOperation = Boolean(deliveryPending) || a.runs.some(r => !TERMINAL.has(r.status) && r.error)
       || (a.comparison.status === 'running' && a.comparison.error);
     if (failedOperation && scheduleRetry) retry(a.id);
     return failedOperation;
@@ -671,6 +694,10 @@ export async function activate(context) {
   };
   if (!minions.onCompleted) throw new RouteError(503, 'minion_completion_feed_unavailable');
   minions.onCompleted(onCompletion);
-  await onCompletion({ jobId: null });
+  for (const name of await currentAuditInventory()) {
+    await advance(name.slice(PREFIX.length), null, true, key => {
+      context.logger.warn('Auditor startup reconciliation incomplete', { key, reason: 'auditor_settings_read_failed' });
+    });
+  }
   return async () => { stopped = true; for (const t of retries.values()) clearTimeout(t); await Promise.all([...locks.values()]); };
 }

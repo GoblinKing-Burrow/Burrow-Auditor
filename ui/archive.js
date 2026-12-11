@@ -41,6 +41,7 @@ export function mountArchive(context) {
     projects = new Map(),
     tab = '';
   let loaded = false,
+    inventoryIncomplete = false,
     listBusy = false,
     detailBusy = false,
     actionBusy = false,
@@ -266,6 +267,7 @@ export function mountArchive(context) {
                   `${a.completedRunnerCount || 0}/${a.runnerCount || 0} runners finished`,
                 ),
               !a.legacy && a.policy && el('p', {}, policyView(a)),
+              a.notificationStatus === 'pending' && help('Notification delivery pending.'),
             ),
           ],
           () => void choose(a.id),
@@ -322,6 +324,7 @@ export function mountArchive(context) {
       ),
       ...(fallback ? [fallback] : []),
       ...(listFailure ? [alert(listFailure)] : []),
+      ...(inventoryIncomplete ? [alert('Some audit records could not be read. These results may be incomplete.')] : []),
       listing,
     );
     listing.scrollTop = scroll;
@@ -345,6 +348,7 @@ export function mountArchive(context) {
       rows = [
         ...new Map((more ? [...rows, ...data.audits] : data.audits).map((a) => [a.id, a])).values(),
       ];
+      inventoryIncomplete = (more && inventoryIncomplete) || data.inventoryIncomplete === true;
       loaded = true;
       timezone = typeof data.timezone === 'string' ? data.timezone : '';
       hasMore = data.hasMore;
@@ -611,6 +615,7 @@ export function mountArchive(context) {
           el('span', { class: 'ba-muted' }, 'Runners returned both Pass and Fail.'),
       ),
     );
+    if (a.notificationStatus === 'pending') body.append(help('Notification delivery pending. Original reports remain available.'));
     if (!a.legacy) body.append(...[policyDetail(a), decisionsView(a)].filter(Boolean));
     if (feedback) body.append(el('p', { class: 'ba-message', role: 'status' }, feedback));
     if (a.error) body.append(alert(a.error));
@@ -800,6 +805,7 @@ export function mountArchive(context) {
       cursor = null;
       hasMore = false;
       loaded = false;
+      inventoryIncomplete = false;
       detailFailure = '';
       feedback = '';
       listBusy = false;
