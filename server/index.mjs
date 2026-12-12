@@ -186,6 +186,10 @@ function dateInZone(instant, timezone) {
   const part = name => parts.find(x => x.type === name).value;
   return `${part('year')}-${part('month')}-${part('day')}`;
 }
+// JSON serialization preserves lone surrogates rather than UTF-8 replacement identity.
+function cursorBinding(projectId, date, timezone, agentId) {
+  return createHash('sha256').update(JSON.stringify([projectId, date, timezone, agentId])).digest('hex');
+}
 function pageInput(query, timezone, agentId) {
   shape(query ?? {}, ['projectId', 'date', 'cursor', 'limit'], 'invalid_audit_query');
   const projectId = query?.projectId ?? '', date = query?.date ?? '', rawLimit = query?.limit ?? 50;
@@ -199,8 +203,10 @@ function pageInput(query, timezone, agentId) {
     try {
       if (typeof query.cursor !== 'string' || query.cursor.length > 4096) throw Error();
       const parsed = JSON.parse(Buffer.from(query.cursor, 'base64url').toString('utf8'));
-      if (parsed.v !== 1 || parsed.projectId !== projectId || parsed.date !== date || parsed.timezone !== timezone || (parsed.agentId ?? null) !== agentId
-        || !nonblank(parsed.createdAt) || !nonblank(parsed.id)) throw Error();
+      const bound = parsed?.v === 1
+        ? parsed.projectId === projectId && parsed.date === date && parsed.timezone === timezone && (parsed.agentId ?? null) === agentId
+        : parsed?.v === 2 && parsed.binding === cursorBinding(projectId, date, timezone, agentId);
+      if (!bound || !nonblank(parsed.createdAt) || !nonblank(parsed.id)) throw Error();
       after = parsed;
     } catch { throw new RouteError(400, 'invalid_audit_cursor'); }
   }
@@ -447,7 +453,7 @@ export async function activate(context) {
     const selected = filtered.slice(0, limit);
     const last = selected.at(-1);
     return { inventoryIncomplete: records.length !== names.length, audits: selected.map(summary), hasMore: filtered.length > limit,
-      nextCursor: filtered.length > limit ? Buffer.from(JSON.stringify({ v: 1, projectId, date, timezone, ...(agentId === null ? {} : { agentId }),
+      nextCursor: filtered.length > limit ? Buffer.from(JSON.stringify({ v: 2, binding: cursorBinding(projectId, date, timezone, agentId),
         createdAt: last.createdAt, id: last.id })).toString('base64url') : null, timezone };
   }
   async function submit(input, identity, signal, { wake = false, register = null, callingThreadEvidenceRef } = {}) {

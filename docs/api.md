@@ -77,3 +77,18 @@ at admission, not proof of inspection). Rejected delivery is separately marked
 `calling_thread_evidence_incomplete` on the run. Without a reference reviewers
 can still inspect other sources and must report material gaps. Manual and old
 records do not acquire a thread reference, flag, or changed recovery task.
+
+Archive continuation cursors now emit v2 with a fixed-size SHA-256 context binding over
+`JSON.stringify([projectId,date,timezone,agentId])` (operator scope uses `null`). JSON
+serialization preserves lone-surrogate identity. Valid v1 cursors remain accepted under
+the existing 4096-character input guard. Filters, operator timezone and caller scope
+must match exactly on replay, including after a fresh Mod activation. This binding is
+not authentication or a signature: trusted route/tool authorization and ownership
+checks remain authoritative.
+
+Each page still enumerates the full inventory and reads whole records in batches of
+eight. Eight bounds concurrent reads, **not total work**, storage volume or memory.
+Unreadable individual records mark `inventoryIncomplete` while readable records can
+continue; inventory enumeration failures still fail the request. Continuation observes
+live storage, not a snapshot: mutations can change later pages. A storage/index redesign
+for bounded total work is separate from this cursor compatibility fix.
