@@ -64,8 +64,7 @@ function projectInput(p) {
   }
   out.runners = p.runners.map(r => {
     shape(r, ['id', 'name', 'harness', 'connectionId', 'model', 'reasoningEffort'], error);
-    if (![r.id, r.connectionId, r.model].every(nonblank) || (r.name !== undefined && typeof r.name !== 'string')
-      || !['burrow', 'codex', 'claude', 'gemini'].includes(r.harness)
+    if (![r.id, r.harness, r.connectionId, r.model].every(nonblank) || (r.name !== undefined && typeof r.name !== 'string')
       || (r.reasoningEffort !== undefined && r.reasoningEffort !== null && (!nonblank(r.reasoningEffort) || r.reasoningEffort.length > 100))) {
       throw new RouteError(400, error);
     }
@@ -600,7 +599,9 @@ export async function activate(context) {
     }
     const cat = await catalog(projects.map(p => p.executionHostId));
     for (const p of projects) for (const r of p.runners) {
-      const model = cat.harnesses.find(h => h.id === r.harness)?.connections?.find(c => c.id === r.connectionId)?.models?.find(m => m.id === r.model);
+      const harness = cat.harnesses.find(h => h.id === r.harness);
+      if (!harness) throw new RouteError(400, 'invalid_configuration');
+      const model = harness.connections?.find(c => c.id === r.connectionId)?.models?.find(m => m.id === r.model);
       if (model && r.reasoningEffort !== null && !model.reasoningEfforts?.includes(r.reasoningEffort)) throw new RouteError(400, 'invalid_reasoning_effort');
     }
     const next = { revision: previous.revision + 1, projects: structuredClone(projects),
