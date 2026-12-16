@@ -651,7 +651,7 @@ export function mountSettings(ctx) {
       field(
         'Contract discovery starting points',
         text(p, 'contractSources', 'contractSources', 3),
-        'One per line. The auditor also discovers original requirements and other applicable contracts.',
+        'One per line. The auditor also checks other applicable contracts within the submitted scope.',
       ),
       pair(
         field('Repositories (optional)', text(p, 'repositories', 'repositories', 2)),

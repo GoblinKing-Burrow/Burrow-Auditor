@@ -14,21 +14,21 @@ Catalog: `{harnesses:[{id,name,available,blockers:string[],connections:[{id,name
 
 ## Audit invocation
 
-`POST /audits` body `{requestId,projectId,subject,objective,references:'',snapshot?:string}` ->202 `{ok:true,audit}`. Existing project auditMode and runner set are frozen at admission; Strict rejects missing/blank snapshot400 `strict_snapshot_required`; snapshot is a general immutable reference whose identity reviewers must verify, not a string that independently establishes proof; caller cannot override/suppress reviewers. Same requestId+exact inputs replays same audit/jobs, conflicting payload409. Run manually from saved selected project in Settings; tools are primary workflow. Original objective/requirement locations must be retrieved and independently assessed, not approved by implementer-provided tests. Retain requestId for retry after uncertain submission. Distinct IDs independently admitted concurrently.
+`POST /audits` body `{requestId,projectId,subject,objective,references:'',snapshot?:string}` ->202 `{ok:true,audit}`. Existing project auditMode and runner set are frozen at admission; Strict rejects missing/blank snapshot400 `strict_snapshot_required`; snapshot is a general immutable reference whose identity reviewers must verify, not a string that independently establishes proof; caller cannot override/suppress reviewers. Same requestId+exact inputs replays same audit/jobs, conflicting payload409. Run manually from saved selected project in Settings; tools are primary workflow. Independently assess applicable sources and disclose gaps; implementer-provided tests cannot establish requirements. Retain requestId for retry after uncertain submission. Distinct IDs independently admitted concurrently.
 `POST /cancel` body `{id}` -> `{ok:true,audit,cancellationRequested}`.
 
 ## Archive and tools
 
 `GET /audits?projectId=&date=YYYY-MM-DD&cursor=&limit=` -> `{ok:true,audits:AuditSummary[],hasMore,nextCursor,timezone}`. Date uses operator timezone; empty all. Summary: `{id,projectId,projectName,subject,status,createdAt,updatedAt,runnerCount,completedRunnerCount,error,verdict,snapshot?:string,policy?:Policy}`.
 `GET /audit?id=` -> `{ok:true,audit,timezone}`. Reads reconcile durable Core-job receipts and start comparison only after every investigation is terminal. Auditor registers `context.minions.onCompleted` at activation: `{jobId:null}` replays owned in-flight records after activation/replacement, and `{jobId}` reconciles records affected by that owner receipt. There is no standing polling timer. Private operator-chat tool submissions register one caller-bound follow-through and complete it only after the final status, all reports/evidence, and comparison (or terminal blocker) are durably saved. The follow-through ID and result bookkeeping stay out of the public read projection. HTTP manual submissions remain Archive-only. No taskboard or synthetic active-chat dispatch.
-Audit: `{id,requestId,projectId,projectName,subject,objective,references,createdAt,updatedAt,status:'preparing'|'running'|'completed'|'partial'|'failed'|'cancelled'|'interrupted',project:Project,requester:{type:'operator'|'agent',agentId?,sessionId?,runId?},runs:AuditRun[],comparison:Comparison,error:null|string,verdictVersion?:1,verdict:null|'pass'|'fail'|'inconclusive'|'split',snapshot?:string,policyVersion?:1,policy?:Policy,decisions?:Decision[],exception?:null|Exception,canRecordException?:boolean}`.
+Audit: `{id,requestId,projectId,projectName,subject,objective,references,createdAt,updatedAt,status:'preparing'|'running'|'completed'|'partial'|'failed'|'cancelled'|'interrupted',project:Project,requester:{type:'operator'|'agent',agentId?,sessionId?,runId?},runs:AuditRun[],comparison:Comparison,error:null|string,verdictVersion?:1,evidencePolicyVersion?:1|2|3,verdict:null|'pass'|'fail'|'inconclusive'|'split',snapshot?:string,policyVersion?:1,policy?:Policy,decisions?:Decision[],exception?:null|Exception,canRecordException?:boolean}`.
 AuditRun: `{id,name,harness,connectionId,model,reasoningEffort,jobId:null|string,status:'preparing'|'queued'|'running'|'succeeded'|'failed'|'interrupted'|'cancelled',report:null|string,evidence:array,blockers:string[],warnings:string[],error:null|string,createdAt,updatedAt,verdict:null|'pass'|'fail'|'inconclusive',verdictReason?:string}`. Report retained exactly as returned; execution succeeded is not audit pass. Errors, partial reports, missing evidence stay visible.
 Comparison: `{status:'pending'|'running'|'completed'|'failed'|'unavailable'|'not_applicable',report:null|string,error:null|string,jobId:null|string,runnerId:null|string,verdictInputsOutdated?:true}`. For one runner not_applicable. For multiple original reports, after all investigations terminal, separate derived comparison run uses first successful configured runner and all original reports. Identifies agreements, disagreements, unique findings and limitations; the comparison can neither rewrite a report nor determine a verdict. If too few returned reports or comparison fails, explicitly unavailable/failed, originals accessible. No cross-investigation report injection before terminal barrier; no claim of OS sandbox secrecy in a shared filesystem.
 
 
 Audits with `verdictVersion:1` capture explicit standalone `Verdict: PASS`, `Verdict: FAIL`, or `Verdict: INCONCLUSIVE` declarations from a successful job’s original report. A preamble is allowed; whole-line Markdown bold is accepted. Repeated identical declarations are allowed; conflicting declarations are inconclusive. Quoted and code examples do not count, and a declaration alone is not a report. Auditor does not interpret prose or use the comparison to infer a verdict. Active retry prompt bytes do not change on upgrade. Original reports, saved comparisons, and delivered notifications are not rewritten or replayed by corrected capture. `comparison.verdictInputsOutdated` flags a saved comparison whose verdict metadata predates and differs from the correction.
 
-A pre-verdict or nonterminal runner has `verdict:null`. Non-successful jobs are marked inconclusive with `runner_did_not_complete`; missing or invalid declarations yield `runner_verdict_missing_or_invalid`. Only those synthesized values have a `verdictReason`. Scope governs the verdict: for example, no live verification is required by a source-only objective.
+A pre-verdict or nonterminal runner has `verdict:null`. Non-successful jobs are marked inconclusive with `runner_did_not_complete`; missing or invalid declarations yield `runner_verdict_missing_or_invalid`. Those synthesized values have a `verdictReason`. Scope governs the verdict: for example, no live verification is required by a source-only objective.
 
 The overall verdict is derived after all investigations reach terminal status, not from execution success or the comparison: any pass plus any fail is `split`; a fail without a pass is `fail`; unanimous pass is `pass`; otherwise `inconclusive`. Pending or historical audits are not assigned a verdict. With multiple runners, comparison status still indicates whether analysis of the original reports is pending or unavailable; the overall verdict does not imply a comparison succeeded.
 
@@ -51,32 +51,10 @@ New follow-through terminal payloads include `policy` and supplied `snapshot` al
 
 Operator HTTP `POST /decision` has the same `{id,requestId,action,rationale}` payload and action/terminal/idempotency rules as `auditor_decide`, but uses existing operator authorization, can access manual as well as agent-owned audits, and records `requester:{type:'operator'}`. This completes the manual Engineer rationale workflow; ordinary agent tools remain owner-scoped. Operator and agent decision keys are separated. Blocked Strict still rejects proceed; Record exception remains a distinct explicit operator action.
 
-### Proposed Core contract: calling-thread evidence (not an HTTP or tool input)
+### Contract evidence
 
-On `auditor_submit`, Core may set `caller.callingThreadEvidenceRef: string`
-(nonblank, at most 4096 UTF-16 code units). It attests to a read-only,
-immutable, authorized view of the actual calling thread through that call,
-not a live session locator or an agent-supplied transcript. Core owns capture,
-access control, redaction, retention and provenance. Omit the field when the
-joint capture/dispatch contract is unsupported or no view can be supplied.
-Auditor stores the opaque value unchanged in the private audit record before
-submitting work. Replay uses the admitted record, never a later thread view.
+Policy version 3 uses project requirements, applicable contracts, submitted scope and technical evidence. Auditor never requests a private thread or forwards one to reviewers. Missing conversation history does not affect verdicts. Requester identity remains for access control, deduplication and delivery, not review. Unconfirmed earlier submissions without a job ID are interrupted rather than replayed under changed instructions.
 
-`context.minions.submit` accepts the optional top-level string
-`callingThreadEvidenceRef` on independent jobs only. Include it in Core's
-exact-input idempotency check. Validate ownership and scope; expose the view
-only to the selected job, preserving message roles, order and gaps. Do not
-expose the handle to models, prompts, reports, logs, API clients or comparison
-jobs. If the harness cannot deliver this view, reject before acceptance with
-`mod_calling_thread_evidence_unavailable`; never silently ignore the field.
-A lost acknowledgement must replay the same job and evidence. Core must retain
-the view across restart/retry and for the life of the review.
-
-New agent details report `threadEvidence: referenced | incomplete` (reference
-at admission, not proof of inspection). Rejected delivery is separately marked
-`calling_thread_evidence_incomplete` on the run. Without a reference reviewers
-can still inspect other sources and must report material gaps. Manual and old
-records do not acquire a thread reference, flag, or changed recovery task.
 
 Archive continuation cursors now emit v2 with a fixed-size SHA-256 context binding over
 `JSON.stringify([projectId,date,timezone,agentId])` (operator scope uses `null`). JSON
@@ -86,9 +64,41 @@ must match exactly on replay, including after a fresh Mod activation. This bindi
 not authentication or a signature: trusted route/tool authorization and ownership
 checks remain authoritative.
 
-Each page still enumerates the full inventory and reads whole records in batches of
-eight. Eight bounds concurrent reads, **not total work**, storage volume or memory.
-Unreadable individual records mark `inventoryIncomplete` while readable records can
-continue; inventory enumeration failures still fail the request. Continuation observes
-live storage, not a snapshot: mutations can change later pages. A storage/index redesign
-for bounded total work is separate from this cursor compatibility fix.
+### Archive work and consistency
+
+The per-activation routing index keeps only key, ID, creation time, owner and
+project, not reports, summaries or settings values. Auditor never changes these
+routing fields. Existing startup reconciliation seeds current records without
+extra reads. Successful saves update the index. Detail still reads the original;
+list reads each selected original and rechecks visibility, filters and order.
+No durable index, background scan, record cap or write-on-read.
+
+* A healthy indexed page reads at most `limit` whole records, eight in flight
+  per request. Up to eight more candidates may be inspected for unavailable
+  or changed rows. Separately, four batches (32 originals) per request repair
+  missing routes, prioritizing unseen keys then rotating failed reads. This
+  bounds full-value reads, **not bytes**, uptime memory or total CPU.
+* Follow `nextCursor` while `hasMore`, even on empty pages. Large cold legacy
+  sets can return `indexing:true` until all names have been attempted. Repair
+  cursors keep the same chronological boundary (null before the first result);
+  the step nonce distinguishes successive pages, not a snapshot or authority.
+  Restart rebuilds hints and may repeat indexing, not audit execution by list.
+* `inventoryIncomplete` means known gaps, not a global health check. Accumulate
+  warnings across pages. Missing/failed reads are retried; restart the listing
+  from page one after repair to see records above the boundary. Enumeration
+  errors and invalid identity/timestamps still fail closed. No cursor advances
+  using a failed or unauthorized record.
+* This is a live traversal, not a snapshot. Each page enumerates keys afresh;
+  inserts before the cursor require refresh, later ones may appear. Removed
+  keys drop out; reads racing deletion can show the pre-delete observation
+  or a gap. Updates are as of individual reads, not one shared instant.
+  Out-of-band changes to immutable routing fields or reuse of a deleted ID
+  without an observed absence are unsupported; restart after offline repairs.
+  A stale hint cannot authorize returning an original.
+
+Core settings listKeys orders **names only** (100 per call), not creation time,
+with no change feed or atomic secondary index. To detect missed writes/removals
+without sacrificing chronological order we retain O(N) name enumeration and
+routing memory and O(M log M) sorting for M matches. Startup still reconciles
+all current records. Avoiding those costs would require a different storage
+contract; paging hash keys alone would silently change ordering and filters.

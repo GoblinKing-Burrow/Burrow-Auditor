@@ -215,7 +215,6 @@ export function mountArchive(context) {
       participants: [...projects].map(([id, label]) => ({ id, label })),
       participantLabel: 'Project',
       searchPlaceholder: 'Search loaded audits',
-      searchMaxLength: 240,
       ...(timezone && timezone !== ctx.timeZone
         ? {
             participantsStatus: `Audit dates use ${timezone}. Timestamps are displayed in your browser’s local time.`,
@@ -227,9 +226,12 @@ export function mountArchive(context) {
     if (!alive()) return;
     const scroll = inventory.querySelector('.archive-session-list')?.scrollTop || 0;
     const audits = visible();
+    const partial = hasMore || inventoryIncomplete || listFailure;
     const count = listBusy
       ? 'Loading…'
-      : `${audits.length}${audits.length !== rows.length ? ` of ${rows.length}` : ''} audits${hasMore ? ' loaded' : ''}`;
+      : ctx.filters?.search?.trim()
+        ? `${audits.length} of ${rows.length} · ${partial ? 'Partial search' : 'Search complete'}`
+        : `${audits.length}${audits.length !== rows.length ? ` of ${rows.length}` : ''} audits${hasMore ? ' loaded' : ''}`;
     const listing = el(
       'div',
       { class: 'archive-session-list' },
@@ -285,7 +287,7 @@ export function mountArchive(context) {
         help(
           rows.length
             ? 'No loaded audits match this search.'
-            : 'No audits match this project and date.',
+            : hasMore || inventoryIncomplete ? 'No matching audits loaded yet.' : 'No audits match this project and date.',
         ),
       );
     if (hasMore)
@@ -317,7 +319,7 @@ export function mountArchive(context) {
       el(
         'div',
         { class: 'archive-pane-heading' },
-        el('strong', {}, count),
+        el('strong', { role: 'status' }, count),
         button(listBusy ? 'Refreshing…' : 'Refresh', () => void load(), {
           disabled: listBusy || actionBusy,
         }),
@@ -745,8 +747,6 @@ export function mountArchive(context) {
       );
     }
     const project = a.project || {};
-    if (a.threadEvidence === 'incomplete' || a.runs?.some(r => r.error === 'calling_thread_evidence_incomplete'))
-      body.append(el('p', { class: 'ba-message' }, 'Calling-thread evidence incomplete: original operator directions may not have been available to every reviewer.'));
     const facts = a.legacy
       ? [
           ['Original request', a.request],

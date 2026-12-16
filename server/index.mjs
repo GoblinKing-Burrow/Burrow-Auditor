@@ -1,7 +1,7 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isAbsolute } from 'node:path';
-import { auditPrompt, comparisonPrompt, MAX_PROMPT_LENGTH } from './prompt.mjs';
+import { auditPrompt, comparisonPrompt } from './prompt.mjs';
 import { captureVerdict, originalVerdict } from './verdict.mjs';
 import { auditPolicy } from './policy.mjs';
 
@@ -116,7 +116,7 @@ function notification(a) {
 }
 function publicAudit(a, operatorAccess = false) {
   if (a.legacy) return a;
-  const { callingThreadEvidenceRef, cancellationRequested, wakeRequested, waitRequested, followThroughId, followThroughResult, followThroughCompleted, ...rest } = a;
+  const { threadEvidence, callingThreadEvidenceRef, callingThreadAssignments, cancellationRequested, wakeRequested, waitRequested, followThroughId, followThroughResult, followThroughCompleted, ...rest } = a;
   const runs = a.runs.map(r => {
     const { submissionAttempted, ...publicRun } = r;
     return { ...publicRun, ...runVerdict(a, r) };
@@ -170,8 +170,14 @@ function jobReceipt(reply, expectedId = null) {
   return job;
 }
 function permanentAdmissionFailure(code) {
-  return ['mod_minion_selection_unavailable', 'mod_minion_execution_host_unavailable',
+  return ['prompt_context_over_budget', 'request_body_too_large', 'mod_minion_selection_unavailable', 'mod_minion_execution_host_unavailable',
     'mod_minion_reasoning_effort_unsupported', 'mod_minion_idempotency_conflict', 'mod_capability_input_invalid'].includes(code);
+}
+// Preserve existing retry identities, including the separate long-ID namespace.
+function reviewerKey(a, r) {
+  const legacy = `auditor:${a.id}:${r.id}`;
+  return legacy.length <= 256 ? legacy
+    : `auditor-v2:${a.id}:${createHash('sha256').update(JSON.stringify(r.id)).digest('hex')}`;
 }
 function argsFor(a, r, task, key) {
   return { idempotencyKey: key, task, harness: r.harness, connectionId: r.connectionId, model: r.model,
@@ -179,9 +185,8 @@ function argsFor(a, r, task, key) {
     target: { kind: 'filesystem', root: a.project.targetRoot } };
 }
 function sortRecords(a, b) { return b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id); }
-function dateInZone(instant, timezone) {
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' })
-    .formatToParts(new Date(instant));
+function dateInZone(instant, formatter) {
+  const parts = formatter.formatToParts(new Date(instant));
   const part = name => parts.find(x => x.type === name).value;
   return `${part('year')}-${part('month')}-${part('day')}`;
 }
@@ -205,6 +210,9 @@ function pageInput(query, timezone, agentId) {
       const bound = parsed?.v === 1
         ? parsed.projectId === projectId && parsed.date === date && parsed.timezone === timezone && (parsed.agentId ?? null) === agentId
         : parsed?.v === 2 && parsed.binding === cursorBinding(projectId, date, timezone, agentId);
+      if (bound && parsed.v === 2 && parsed.repair === true && parsed.id === null && parsed.createdAt === null) {
+        return { projectId, date, limit, after: null };
+      }
       if (!bound || !nonblank(parsed.createdAt) || !nonblank(parsed.id)) throw Error();
       after = parsed;
     } catch { throw new RouteError(400, 'invalid_audit_cursor'); }
@@ -217,7 +225,22 @@ export async function activate(context) {
   const locks = new Map(), active = new Set(), retries = new Map();
   let stopped = false;
   function isPending(a) { return !auditFinal(a) || Boolean(a.followThroughId && !a.followThroughCompleted); }
-  function updateActive(a) { if (isPending(a)) active.add(a.id); else active.delete(a.id); }
+  // Only immutable routing fields. Never serve a summary or grant access from this map.
+  const routes = new Map(), failedReads = new Set();
+  function remember(name, a) {
+    if (!a || typeof a.id !== 'string' || !/^[a-f0-9]{64}$/.test(a.id)
+      || ![PREFIX + a.id, LEGACY_PREFIX + a.id].includes(name)
+      || typeof a.createdAt !== 'string' || !Number.isFinite(Date.parse(a.createdAt))
+      || typeof a.updatedAt !== 'string' || !Number.isFinite(Date.parse(a.updatedAt))) return false;
+    const owner = a.projectId && !a.legacy && a.requester?.type === 'agent' ? a.requester.agentId : null;
+    routes.set(name, { name, id: a.id, createdAt: a.createdAt, projectId: a.projectId || null, owner });
+    failedReads.delete(name);
+    return true;
+  }
+  function updateActive(a, id = a.id) {
+    remember(PREFIX + id, a);
+    if (isPending(a)) active.add(a.id); else active.delete(a.id);
+  }
   // Retry an actual failed reconciliation, never periodically read healthy jobs.
   function retry(id, attempt = 1) {
     if (stopped || retries.has(id)) return;
@@ -254,9 +277,24 @@ export async function activate(context) {
     return z.timezone;
   }
   async function catalog(hostIds = []) {
-    const result = await call(() => minions.catalog({ executionHostIds: [...new Set(hostIds)] }), 'minion_catalog_unavailable');
-    if (!Array.isArray(result?.harnesses) || !Array.isArray(result.hosts)) throw new RouteError(503, 'invalid_minion_catalog');
-    return result;
+    const ids = [...new Set(hostIds)];
+    const hosts = new Map(), errors = new Map();
+    let catalog, complete = true;
+    // Even an empty configuration needs Core's local/default catalog.
+    for (let start = 0; start < Math.max(1, ids.length); start += 100) {
+      const executionHostIds = ids.slice(start, start + 100);
+      const result = await call(() => minions.catalog({ executionHostIds }), 'minion_catalog_unavailable');
+      if (!Array.isArray(result?.harnesses) || !Array.isArray(result.hosts)) throw new RouteError(503, 'invalid_minion_catalog');
+      if (ids.length <= 100) return result;
+      catalog ??= { ...result };
+      for (const host of result.hosts) hosts.set(host.id, host);
+      if (result.discovery) {
+        complete &&= result.discovery.complete === true;
+        for (const error of result.discovery.errors) errors.set(JSON.stringify(error), error);
+        catalog.discovery = { complete, errors: [...errors.values()] };
+      }
+    }
+    return { ...catalog, hosts: [...hosts.values()] };
   }
   async function auditInventory(signal) {
     const names = [], cursors = new Set();
@@ -316,19 +354,19 @@ export async function activate(context) {
   }
   async function submitRun(a, r) {
     if (r.jobId || TERMINAL.has(r.status)) return;
+    // Never replay an uncertain pre-cutover submission under different task bytes.
+    if (r.submissionAttempted && a.evidencePolicyVersion !== 3) {
+      r.status = 'interrupted'; r.error = 'prior_submission_unconfirmed'; await save(a); return;
+    }
     const task = auditPrompt(a, r);
-    if (task.length > MAX_PROMPT_LENGTH) { r.status = 'failed'; r.error = 'audit_prompt_too_large'; await save(a); return; }
     if (!r.submissionAttempted) { r.submissionAttempted = true; await save(a); }
     try {
-      const args = argsFor(a, r, task, `auditor:${a.id}:${r.id}`);
-      if (a.callingThreadEvidenceRef) args.callingThreadEvidenceRef = a.callingThreadEvidenceRef;
+      const args = argsFor(a, r, task, reviewerKey(a, r));
       const result = await call(() => minions.submit(args), 'minion_submit_failed');
       applyRun(a, r, jobReceipt(result)); await save(a);
     } catch (e) {
       r.error = safeCode(e, 'minion_submit_failed');
-      if (a.callingThreadEvidenceRef && ['mod_calling_thread_evidence_unavailable', 'mod_capability_input_invalid'].includes(r.error)) {
-        r.error = 'calling_thread_evidence_incomplete'; r.status = 'failed';
-      } else if (permanentAdmissionFailure(r.error)) r.status = 'failed';
+      if (permanentAdmissionFailure(r.error)) r.status = 'failed';
       await save(a);
     }
   }
@@ -352,9 +390,6 @@ export async function activate(context) {
     const captureVersion = a.comparison.status === 'pending' ? 2 : a.comparison.captureVersion;
     const original = a.verdictVersion === 1 && captureVersion !== 2;
     const task = comparisonPrompt(a.verdictVersion === 1 ? { ...a, runs: a.runs.map(r => ({ ...r, ...runVerdict(a, r, original) })) } : a, reports, runner);
-    if (task.length > MAX_PROMPT_LENGTH) {
-      a.comparison.status = 'failed'; a.comparison.error = 'comparison_prompt_too_large'; await save(a); return;
-    }
     a.comparison.status = 'running'; a.comparison.runnerId = runner.id;
     if (captureVersion === 2) a.comparison.captureVersion = captureVersion;
     await save(a);
@@ -434,28 +469,69 @@ export async function activate(context) {
     const timezone = await zone();
     const { projectId, date, limit, after } = pageInput(query, timezone, agentId);
     const names = await auditInventory(signal);
-    const records = [], batchSize = 8;
-    for (let i = 0; i < names.length; i += batchSize) {
-      signal?.throwIfAborted();
-      const batch = await Promise.allSettled(names.slice(i, i + batchSize).map(name => get(name)));
-      for (const read of batch) if (read.status === 'fulfilled') records.push(read.value);
+    const binding = cursorBinding(projectId, date, timezone, agentId);
+    const encode = fields => Buffer.from(JSON.stringify({ v: 2, binding, ...fields })).toString('base64url');
+    const present = new Set(names);
+    for (const map of [routes, failedReads]) for (const key of map.keys()) if (!present.has(key)) map.delete(key);
+    const fresh = new Map();
+    async function load(keys) {
+      for (let i = 0; i < keys.length; i += 8) {
+        signal?.throwIfAborted();
+        const batch = keys.slice(i, i + 8);
+        const results = await Promise.allSettled(batch.map(name => get(name)));
+        signal?.throwIfAborted();
+        for (const [j, read] of results.entries()) {
+          const name = batch[j];
+          if (read.status === 'rejected' || read.value == null) {
+            routes.delete(name);
+            failedReads.delete(name); // rotate failures behind other retry candidates
+            failedReads.add(name);
+          } else {
+            if (!remember(name, read.value)) throw new RouteError(503, 'invalid_audit_inventory');
+            fresh.set(name, read.value.projectId ? read.value : legacyRecord(read.value));
+          }
+        }
+      }
     }
-    signal?.throwIfAborted();
-    if (records.some(a => !a || typeof a.id !== 'string' || !/^[a-f0-9]{64}$/.test(a.id)
-      || typeof a.createdAt !== 'string' || !Number.isFinite(Date.parse(a.createdAt))
-      || typeof a.updatedAt !== 'string' || !Number.isFinite(Date.parse(a.updatedAt)))) {
-      throw new RouteError(503, 'invalid_audit_inventory');
+    // Four batches per request to index legacy/new keys or repair missed startup reads.
+    // Finish discovery before moving the chronological boundary, even for sparse filters.
+    const unseen = names.filter(name => !routes.has(name) && !failedReads.has(name));
+    const repair = unseen.slice(0, 32);
+    for (const name of failedReads) {
+      if (repair.length === 32) break;
+      if (present.has(name)) repair.push(name);
     }
-    const entries = records.map(a => a.projectId ? a : legacyRecord(a)).filter(a => auditVisible(a, agentId) && (!projectId || a.projectId === projectId)
-      && (!date || dateInZone(a.createdAt, timezone) === date)).sort(sortRecords);
-    const filtered = after ? entries.filter(a => sortRecords(a, after) > 0) : entries;
-    const selected = filtered.slice(0, limit);
-    const last = selected.at(-1);
-    return { inventoryIncomplete: records.length !== names.length, audits: selected.map(summary), hasMore: filtered.length > limit,
-      nextCursor: filtered.length > limit ? Buffer.from(JSON.stringify({ v: 2, binding: cursorBinding(projectId, date, timezone, agentId),
-        createdAt: last.createdAt, id: last.id })).toString('base64url') : null, timezone };
+    await load(repair);
+    const continuation = () => encode({ repair: true, step: randomUUID(), createdAt: after?.createdAt ?? null, id: after?.id ?? null });
+    if (unseen.length > repair.length) return { inventoryIncomplete: names.some(name => failedReads.has(name)),
+      indexing: true, audits: [], hasMore: true, nextCursor: continuation(), timezone };
+
+    const formatter = date && new Intl.DateTimeFormat('en-US', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' });
+    const matches = a => (!projectId || a.projectId === projectId) && (!date || dateInZone(a.createdAt, formatter) === date)
+      && (!after || sortRecords(a, after) > 0);
+    const candidates = names.map(name => routes.get(name)).filter(a => a && (agentId === null || a.owner === agentId) && matches(a)).sort(sortRecords);
+    let incomplete = names.some(name => !routes.has(name));
+    const audits = [];
+    let offset = 0;
+    // At most one extra batch of candidates if reads fail or routing changes mid-page.
+    while (offset < Math.min(candidates.length, limit + 8) && audits.length < limit) {
+      const chunk = candidates.slice(offset, Math.min(offset + limit - audits.length, limit + 8));
+      offset += chunk.length;
+      await load(chunk.map(row => row.name).filter(name => !fresh.has(name)));
+      for (const row of chunk) {
+        const a = fresh.get(row.name);
+        if (!a || !auditVisible(a, agentId) || !matches(a) || sortRecords(a, row) !== 0) {
+          incomplete = true;
+          continue;
+        }
+        audits.push(summary(a));
+      }
+    }
+    const hasMore = offset < candidates.length, last = audits.at(-1);
+    return { inventoryIncomplete: incomplete, audits, hasMore, timezone,
+      nextCursor: !hasMore ? null : last ? encode({ createdAt: last.createdAt, id: last.id }) : continuation() };
   }
-  async function submit(input, identity, signal, { wake = false, register = null, callingThreadEvidenceRef } = {}) {
+  async function submit(input, identity, signal, { wake = false, register = null } = {}) {
     const owner = identity.type === 'agent' ? [identity.type, identity.agentId, identity.sessionId ?? ''] : ['operator'];
     const id = createHash('sha256').update(JSON.stringify([owner, input.requestId])).digest('hex');
     return locked(id, async () => {
@@ -477,16 +553,11 @@ export async function activate(context) {
       const createdAt = now();
       a = { id, ...input, projectName: project.name, project: structuredClone(project), createdAt, updatedAt: createdAt,
         status: 'preparing', requester: identity, cancellationRequested: false, error: null, verdictVersion: 1, reportDeliveryVersion: 1,
-        policyVersion: 1, decisions: [], exception: null,
+        policyVersion: 1, evidencePolicyVersion: 3, decisions: [], exception: null,
         runs: project.runners.map(r => ({ id: r.id, name: r.name, harness: r.harness, connectionId: r.connectionId,
           model: r.model, reasoningEffort: r.reasoningEffort ?? null, jobId: null, status: 'preparing', report: null,
           evidence: [], blockers: [], warnings: [], error: null, createdAt, updatedAt: createdAt, submissionAttempted: false })),
         comparison: { status: project.runners.length === 1 ? 'not_applicable' : 'pending', report: null, error: null, jobId: null, runnerId: null } };
-      if (identity.type === 'agent') {
-        const valid = nonblank(callingThreadEvidenceRef) && callingThreadEvidenceRef.length <= 4096;
-        a.threadEvidence = valid ? 'referenced' : 'incomplete';
-        if (valid) a.callingThreadEvidenceRef = callingThreadEvidenceRef;
-      }
       for (const r of a.runs) {
         const reason = eligible(r, project, cat);
         if (reason) { r.status = 'failed'; r.error = reason; }
@@ -635,7 +706,7 @@ export async function activate(context) {
       if (typeof wake !== 'boolean') throw new RouteError(400, 'invalid_audit_request');
       const register = caller.followThroughOrigin && context.followThrough?.register
         ? request => context.followThrough.register(request) : null;
-      const result = await submit(inputAudit(auditInput), who, signal, { wake, register, callingThreadEvidenceRef: caller.callingThreadEvidenceRef });
+      const result = await submit(inputAudit(auditInput), who, signal, { wake, register });
       const waitReceiptId = result.waitRequested && register && result.requester.runId === who.runId ? result.followThroughId : null;
       return { audit: publicAudit(result), ...(!wake ? (waitReceiptId ? { waitReceiptId } : { waitUnavailable: 'audit_wait_source_unavailable' }) : {}) };
     }],
@@ -653,6 +724,7 @@ export async function activate(context) {
   ];
   for (const [name, inputSchema, handler] of specs) context.tools?.register({ name, description: name === 'auditor_submit'
       ? 'Dispatch independent auditors when an inspection is requested or useful. Reports and verdicts are evidence for the agent to evaluate under the operator’s requirements. Project policy is frozen at submission: Engineer is advisory (record decisions and rationale with auditor_decide); Strict requires a subsequent PASS on the exact corrected snapshot before proceeding after a non-PASS, unless the operator records an exception. Strict does not require audits for every task and does not restrict Core tools. With wake omitted, the returned waitReceiptId supports mod_wait when continued work needs the result; save the original scope and next decision. Set wake:true for a standalone audit report the operator asked for. Result delivery does not choose review or release policy.'
+      : name === 'auditor_list' ? 'List your audits in live chronological pages. Follow nextCursor while hasMore even on empty indexing pages. If inventoryIncomplete, refresh from the start after storage recovers.'
       : name === 'auditor_decide' ? 'Record the engineer’s action and rationale on an owned terminal audit. Engineer findings are advisory; proceeding on blocked Strict work is rejected. Only the operator can authorize an exception through the operator interface. This is a decision record, not a tool or release permission.'
         : `Burrow Auditor: ${name.replaceAll('_', ' ')}`,
     inputSchema, availability: 'mod-authorized', async handler(args, caller) {
@@ -673,7 +745,7 @@ export async function activate(context) {
         return false;
       }
       if (!a) { active.delete(id); return false; }
-      updateActive(a);
+      updateActive(a, id);
       if (!isPending(a)) return false;
       if (jobId !== null && !a.runs.some(r => r.jobId === jobId || (r.submissionAttempted && !r.jobId))
         && !(a.comparison.jobId === jobId || (a.comparison.status === 'running' && !a.comparison.jobId))) return false;
