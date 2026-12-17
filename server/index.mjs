@@ -1,3 +1,4 @@
+import { observer } from './telemetry.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isAbsolute } from 'node:path';
@@ -222,6 +223,7 @@ function pageInput(query, timezone, agentId) {
 
 export async function activate(context) {
   const { api, settings, minions, operator } = context;
+  const observe = observer(context.telemetry);
   const locks = new Map(), active = new Set(), retries = new Map();
   let stopped = false;
   function isPending(a) { return !auditFinal(a) || Boolean(a.followThroughId && !a.followThroughCompleted); }
@@ -259,8 +261,8 @@ export async function activate(context) {
     locks.set(key, tail);
     try { return await work; } finally { if (locks.get(key) === tail) locks.delete(key); }
   }
-  const get = (key, fallback = null) => call(() => settings.get(key, fallback), 'auditor_settings_read_failed');
-  const set = (key, value) => call(() => settings.set(key, value), 'auditor_settings_write_failed');
+  const get = (key, fallback = null) => call(() => observe('resolve', async () => settings.get(key, fallback)), 'auditor_settings_read_failed');
+  const set = (key, value) => call(() => observe('persist', async () => settings.set(key, value)), 'auditor_settings_write_failed');
   async function configuration() {
     const saved = await get(CONFIG, { revision: 0, projects: [] });
     if (Array.isArray(saved?.projects) && Number.isSafeInteger(saved.revision)) {
@@ -271,7 +273,7 @@ export async function activate(context) {
     throw new RouteError(503, 'invalid_auditor_configuration');
   }
   async function zone() {
-    const z = await call(() => operator.timezone(), 'operator_timezone_unavailable');
+    const z = await call(() => observe('resolve', async () => operator.timezone()), 'operator_timezone_unavailable');
     if (!nonblank(z?.timezone)) throw new RouteError(503, 'invalid_operator_timezone');
     try { new Intl.DateTimeFormat('en-US', { timeZone: z.timezone }); } catch { throw new RouteError(503, 'invalid_operator_timezone'); }
     return z.timezone;
@@ -283,7 +285,7 @@ export async function activate(context) {
     // Even an empty configuration needs Core's local/default catalog.
     for (let start = 0; start < Math.max(1, ids.length); start += 100) {
       const executionHostIds = ids.slice(start, start + 100);
-      const result = await call(() => minions.catalog({ executionHostIds }), 'minion_catalog_unavailable');
+      const result = await call(() => observe('resolve', async () => minions.catalog({ executionHostIds })), 'minion_catalog_unavailable');
       if (!Array.isArray(result?.harnesses) || !Array.isArray(result.hosts)) throw new RouteError(503, 'invalid_minion_catalog');
       if (ids.length <= 100) return result;
       catalog ??= { ...result };
@@ -301,7 +303,7 @@ export async function activate(context) {
     let cursor = null;
     do {
       signal?.throwIfAborted();
-      const page = await call(() => settings.keys({ prefix: LEGACY_PREFIX, cursor, limit: 100 }), 'auditor_inventory_unavailable');
+      const page = await call(() => observe('resolve', async () => settings.keys({ prefix: LEGACY_PREFIX, cursor, limit: 100 })), 'auditor_inventory_unavailable');
       if (!Array.isArray(page?.names) || typeof page.hasMore !== 'boolean'
         || page.names.some((n, i) => typeof n !== 'string' || !n.startsWith(LEGACY_PREFIX)
           || (cursor !== null && n <= cursor) || (i > 0 && n <= page.names[i - 1]))
@@ -340,7 +342,7 @@ export async function activate(context) {
         ? { auditId: a.id, readTool: 'auditor_read', status: a.status, verdict: auditVerdict(a) } : result;
       await save(a);
     }
-    try { await context.followThrough.complete({ id: a.followThroughId, result: a.followThroughResult }); }
+    try { await observe('deliver', async () => context.followThrough.complete({ id: a.followThroughId, result: a.followThroughResult })); }
     catch { return true; } // Delivery retries must not hide durable reports or abort activation.
     a.followThroughCompleted = true; await save(a);
   }
@@ -362,7 +364,7 @@ export async function activate(context) {
     if (!r.submissionAttempted) { r.submissionAttempted = true; await save(a); }
     try {
       const args = argsFor(a, r, task, reviewerKey(a, r));
-      const result = await call(() => minions.submit(args), 'minion_submit_failed');
+      const result = await call(() => observe('dispatch', async () => minions.submit(args)), 'minion_submit_failed');
       applyRun(a, r, jobReceipt(result)); await save(a);
     } catch (e) {
       r.error = safeCode(e, 'minion_submit_failed');
@@ -373,7 +375,7 @@ export async function activate(context) {
   async function compare(a) {
     if (a.comparison.status === 'running' && a.comparison.jobId) {
       try {
-        const job = jobReceipt(await call(() => minions.read(a.comparison.jobId), 'comparison_read_failed'), a.comparison.jobId);
+        const job = jobReceipt(await call(() => observe('sync', async () => minions.read(a.comparison.jobId)), 'comparison_read_failed'), a.comparison.jobId);
         if (TERMINAL.has(job.status)) await compareReceipt(a, job);
         else if (a.comparison.error !== null) { a.comparison.error = null; await save(a); }
       } catch (e) { a.comparison.error = safeCode(e, 'comparison_read_failed'); await save(a); }
@@ -394,7 +396,7 @@ export async function activate(context) {
     if (captureVersion === 2) a.comparison.captureVersion = captureVersion;
     await save(a);
     try {
-      const receipt = jobReceipt(await call(() => minions.submit(argsFor(a, runner, task, `auditor-comparison:${a.id}`)), 'comparison_submit_failed'));
+      const receipt = jobReceipt(await call(() => observe('dispatch', async () => minions.submit(argsFor(a, runner, task, `auditor-comparison:${a.id}`))), 'comparison_submit_failed'));
       a.comparison.jobId = receipt.id; a.comparison.error = null; await save(a);
       // The submit receipt itself may already be terminal; do not require an additional read.
       if (TERMINAL.has(receipt.status)) await compareReceipt(a, receipt);
@@ -417,7 +419,7 @@ export async function activate(context) {
       if (!r.jobId) await submitRun(a, r); // Recover a possibly accepted but unacknowledged receipt with the SAME key.
       if (!r.jobId) continue;
       try {
-        const job = jobReceipt(await call(() => minions.cancel(r.jobId), 'minion_cancel_failed'), r.jobId);
+        const job = jobReceipt(await call(() => observe('dispatch', async () => minions.cancel(r.jobId)), 'minion_cancel_failed'), r.jobId);
         applyRun(a, r, job); await save(a);
       } catch (e) { r.error = safeCode(e, 'minion_cancel_failed'); await save(a); }
     }
@@ -428,7 +430,7 @@ export async function activate(context) {
       }
       if (a.comparison.jobId && a.comparison.status === 'running') {
         try {
-          const job = jobReceipt(await call(() => minions.cancel(a.comparison.jobId), 'comparison_cancel_failed'), a.comparison.jobId);
+          const job = jobReceipt(await call(() => observe('dispatch', async () => minions.cancel(a.comparison.jobId)), 'comparison_cancel_failed'), a.comparison.jobId);
           if (TERMINAL.has(job.status)) await compareReceipt(a, job);
         } catch (e) { a.comparison.error = safeCode(e, 'comparison_cancel_failed'); await save(a); }
       }
@@ -455,7 +457,7 @@ export async function activate(context) {
     for (const r of a.runs) if (r.status === 'preparing') await submitRun(a, r);
     for (const r of a.runs) if (r.jobId && !TERMINAL.has(r.status)) {
       try {
-        const job = jobReceipt(await call(() => minions.read(r.jobId), 'minion_read_failed'), r.jobId);
+        const job = jobReceipt(await call(() => observe('sync', async () => minions.read(r.jobId)), 'minion_read_failed'), r.jobId);
         if (job.status !== r.status || r.error !== null) { applyRun(a, r, job); await save(a); }
       } catch (e) { r.error = safeCode(e, 'minion_read_failed'); await save(a); }
     }
@@ -565,7 +567,7 @@ export async function activate(context) {
       // Register before work can finish, in the same per-audit critical section
       // used by event handling and idempotent replay. Never replace a return.
       if (register) {
-        const registration = await call(() => register({ key: `auditor:${id}`, ...(!wake ? { wait: true } : {}) }), 'follow_through_registration_failed');
+        const registration = await call(() => observe('schedule', async () => register({ key: `auditor:${id}`, ...(!wake ? { wait: true } : {}) })), 'follow_through_registration_failed');
         if (!nonblank(registration?.id)) throw new RouteError(503, 'invalid_follow_through_registration');
         a.wakeRequested = wake;
         a.waitRequested = !wake;
