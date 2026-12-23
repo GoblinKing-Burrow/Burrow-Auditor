@@ -34,9 +34,12 @@ export function mountArchive(context) {
     prefix = `ba-archive-${++mounts}`;
   const { el, button, field } = view(doc),
     lifetime = new AbortController();
+  // A reference is a passive, exact reader. Never fall back to the first inventory row.
+  const recorded = context.reference !== undefined;
+  if (recorded) assert(context.reference?.type === 'audit' && typeof context.reference.id === 'string' && context.reference.id.trim());
   let ctx = { ...context, filters: { ...context.filters } },
     rows = [],
-    selectedId = '',
+    selectedId = context.reference?.id || '',
     records = new Map(),
     projects = new Map(),
     tab = '';
@@ -61,9 +64,10 @@ export function mountArchive(context) {
     'div',
     { class: 'ba-archive archive-split-view' },
     el('link', { rel: 'stylesheet', href: new URL('./control.css', import.meta.url).href }),
-    inventory,
+    !recorded && inventory,
     pane,
   );
+  if (recorded) shell.classList.add('ba-recorded');
   root.replaceChildren(shell);
   const alive = () => !lifetime.signal.aborted;
   const filter = () => ({ date: ctx.date || '', projectId: ctx.filters?.participantId || '' });
@@ -160,7 +164,7 @@ export function mountArchive(context) {
   }
   function policyDetail(audit) {
     if (!audit.policy) return;
-    const canRecord = audit.canRecordException === true && !active(audit) &&
+    const canRecord = !recorded && audit.canRecordException === true && !active(audit) &&
       audit.policy.mode === 'strict' && audit.policy.state === 'blocked' && audit.snapshot?.trim();
     let record;
     if (canRecord)
@@ -179,7 +183,7 @@ export function mountArchive(context) {
     );
   }
   function decisionsView(audit) {
-    const canRecord = audit.canRecordDecision === true && !active(audit) && audit.policy;
+    const canRecord = !recorded && audit.canRecordDecision === true && !active(audit) && audit.policy;
     if (!audit.decisions?.length && !canRecord) return;
     let record;
     if (canRecord)
@@ -393,6 +397,7 @@ export function mountArchive(context) {
     const controller = (detailRequest = new AbortController()),
       epoch = ++detailEpoch,
       id = selectedId;
+    if (recorded) records.clear();
     detailBusy = true;
     detailFailure = '';
     detailPaint();
@@ -400,7 +405,7 @@ export function mountArchive(context) {
       const { audit } = await request(
         api,
         controller.signal,
-        `/audit?id=${encodeURIComponent(id)}`,
+        `/audit?id=${encodeURIComponent(id)}${recorded ? '&recorded=1' : ''}`,
       );
       auditResponse(audit, true);
       assert(audit.id === id);
@@ -410,20 +415,20 @@ export function mountArchive(context) {
       if (at >= 0) rows[at] = { ...rows[at], ...audit };
     } catch (cause) {
       if (alive() && epoch === detailEpoch)
-        detailFailure = errorText(
+        detailFailure = recorded ? 'This audit is unavailable.' : errorText(
           cause,
           'Couldn’t check this audit. Any report below is from the previous check.',
         );
     } finally {
       if (alive() && epoch === detailEpoch) {
         detailBusy = false;
-        listPaint();
+        if (!recorded) listPaint();
         detailPaint();
       }
     }
   }
   async function mutate(path, body) {
-    if (!alive() || actionBusy || detailBusy) return;
+    if (recorded || !alive() || actionBusy || detailBusy) return;
     const id = selectedId,
       queryKey = key();
     actionBusy = true;
@@ -447,7 +452,7 @@ export function mountArchive(context) {
           : 'Original submission reconciled.';
     } catch (cause) {
       if (alive())
-        detailFailure = errorText(
+        detailFailure = recorded ? 'This audit is unavailable.' : errorText(
           cause,
           'The action was not confirmed. Check progress before retrying.',
         );
@@ -568,6 +573,20 @@ export function mountArchive(context) {
       );
     return content;
   }
+  function copyReference(id) {
+    const value = `[mod:burrow-auditor:audit:${encodeURIComponent(id)}]`;
+    const copy = button('Copy reference', async () => {
+      try {
+        await win.navigator.clipboard.writeText(value);
+        copy.textContent = 'Copied';
+      } catch {
+        const field = el('input', { readonly: true, 'aria-label': 'Audit reference', value });
+        copy.replaceWith(field);
+        field.select();
+      }
+    });
+    return copy;
+  }
   function detailPaint() {
     if (!alive()) return;
     const a = current(),
@@ -593,9 +612,12 @@ export function mountArchive(context) {
           `${summary?.legacy ? 'Legacy audit' : summary?.projectName || 'Project'} · ${stamp(summary?.createdAt)}`,
         ),
       ),
-      button(detailBusy ? 'Checking…' : 'Check progress', () => void checkDetail(), {
-        disabled: detailBusy || actionBusy,
-      }),
+      actions(
+        a && copyReference(a.id),
+        button(detailBusy ? 'Checking…' : recorded ? 'Refresh' : 'Check progress', () => void checkDetail(), {
+          disabled: detailBusy || actionBusy,
+        }),
+      ),
     );
     const body = el('div', { class: 'archive-content-body ba-audit-body' });
     pane.replaceChildren(toolbar, body);
@@ -641,7 +663,7 @@ export function mountArchive(context) {
             'Partial results. Some independent audits did not return a complete successful execution. Read each report and its limitations.',
           ),
         );
-      if (active(a))
+      if (!recorded && active(a))
         body.append(
           actions(
             button('Request cancellation', () => void mutate('/cancel', { id: a.id }), {
@@ -649,7 +671,7 @@ export function mountArchive(context) {
             }),
           ),
         );
-      if (a.status === 'preparing' && a.requestId)
+      if (!recorded && a.status === 'preparing' && a.requestId)
         body.append(
           actions(
             button(
@@ -787,7 +809,7 @@ export function mountArchive(context) {
     );
   }
   function update(next) {
-    if (!alive()) return;
+    if (!alive() || recorded) return;
     const previous = key();
     ctx = { ...next, filters: { ...next.filters } };
     if (timezone) header();
@@ -826,20 +848,26 @@ export function mountArchive(context) {
       detailPaint();
     }
   }
-  header();
-  listPaint();
-  detailPaint();
-  void load();
-  // Configuration is optional for reading Archive. Removed projects remain available from retained summaries.
-  void request(api, lifetime.signal, '/configuration')
-    .then((data) => {
-      configurationResponse(data);
-      if (!alive()) return;
-      for (const p of data.configuration.projects) projects.set(p.id, p.name);
-      header();
-      if (!ctx.configureHeader) listPaint();
-    })
-    .catch(() => {});
+  if (recorded) {
+    void checkDetail().then(() => {
+      if (alive()) pane.querySelector('h2')?.focus();
+    });
+  } else {
+    header();
+    listPaint();
+    detailPaint();
+    void load();
+    // Configuration is optional for reading Archive. Removed projects remain available from retained summaries.
+    void request(api, lifetime.signal, '/configuration')
+      .then((data) => {
+        configurationResponse(data);
+        if (!alive()) return;
+        for (const p of data.configuration.projects) projects.set(p.id, p.name);
+        header();
+        if (!ctx.configureHeader) listPaint();
+      })
+      .catch(() => {});
+  }
   return {
     update,
     unmount() {

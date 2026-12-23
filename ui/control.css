@@ -472,3 +472,10 @@
   display: grid;
   gap: 10px;
 }
+.ba-archive.ba-recorded .archive-reader-pane {
+  grid-column: 1 / -1;
+}
+.ba-archive .archive-reader-toolbar .ba-actions {
+  flex-wrap: wrap;
+  margin: 0;
+}

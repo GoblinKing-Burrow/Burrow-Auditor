@@ -102,3 +102,9 @@ without sacrificing chronological order we retain O(N) name enumeration and
 routing memory and O(M log M) sorting for M matches. Startup still reconciles
 all current records. Avoiding those costs would require a different storage
 contract; paging hash keys alone would silently change ordering and filters.
+
+### Recorded Archive references
+
+`contributions.references: ["audit"]` declares `[mod:burrow-auditor:audit:<encodedId>]` as an Archive locator. `reference_read` only validates the enabled locator type. It does not dispatch a tool, verify access or establish that an audit exists.
+
+For an explicit reference read, use `auditor_read({id, recorded: true})` with the decoded ID under the normal agent ownership check. The operator Archive opens and refreshes `GET /audit?id=<encodedId>&recorded=1`. Both return saved details (including snapshot, originals and comparison when available) without reconciling jobs or starting a pending comparison. Missing and unauthorized records do not produce a preview. Omitting the flag retains the ordinary reconciliation behavior.

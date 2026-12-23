@@ -577,13 +577,15 @@ export async function activate(context) {
       await continueAudit(a); return a;
     });
   }
-  async function read(id, signal, agentId = null) {
+  async function read(id, signal, agentId = null, recorded = false) {
     return locked(id, async () => {
       signal?.throwIfAborted();
       const a = await record(id);
       if (!auditVisible(a, agentId)) throw new RouteError(404, 'audit_not_found');
       if (a.legacy) return a;
-      await continueAudit(a); return publicAudit(a, agentId === null);
+      // Reference opens only project saved state, even if a comparison is due.
+      if (!recorded) await continueAudit(a);
+      return publicAudit(a, agentId === null);
     });
   }
   async function cancel(id, signal, agentId = null) {
@@ -685,7 +687,11 @@ export async function activate(context) {
   }));
   route('post', '/audits', async ({ body }, signal) => ok(202, { audit: publicAudit(await submit(inputAudit(body), { type: 'operator' }, signal), true) }));
   route('get', '/audits', async ({ query }, signal) => ok(200, await list(query, signal)));
-  route('get', '/audit', async ({ query }, signal) => { shape(query ?? {}, ['id'], 'invalid_audit_query'); return ok(200, { audit: await read(query?.id, signal), timezone: await zone() }); });
+  route('get', '/audit', async ({ query }, signal) => {
+    shape(query ?? {}, ['id', 'recorded'], 'invalid_audit_query');
+    if (query?.recorded !== undefined && query.recorded !== '1') throw new RouteError(400, 'invalid_audit_query');
+    return ok(200, { audit: await read(query?.id, signal, null, query?.recorded === '1'), timezone: await zone() });
+  });
   route('post', '/cancel', async ({ body }, signal) => { shape(body, ['id'], 'invalid_cancel_request'); return ok(200, await cancel(body.id, signal)); });
 
   route('post', '/decision', async ({ body }, signal) => ok(200, { audit: await decide(body, { type: 'operator' }, signal) }));
@@ -712,8 +718,13 @@ export async function activate(context) {
       const waitReceiptId = result.waitRequested && register && result.requester.runId === who.runId ? result.followThroughId : null;
       return { audit: publicAudit(result), ...(!wake ? (waitReceiptId ? { waitReceiptId } : { waitUnavailable: 'audit_wait_source_unavailable' }) : {}) };
     }],
-    ['auditor_read', { type: 'object', required: ['id'], properties: { id: { type: 'string' } }, additionalProperties: false },
-    (body, who, signal) => { shape(body, ['id'], 'invalid_audit_query'); return read(body.id, signal, who.agentId).then(audit => ({ audit })); }],
+    ['auditor_read', { type: 'object', required: ['id'], properties: { id: { type: 'string' },
+      recorded: { type: 'boolean', description: 'True for references: read saved state without reconciliation or dispatch.' } }, additionalProperties: false },
+    async (body, who, signal) => {
+      shape(body, ['id', 'recorded'], 'invalid_audit_query');
+      if (body.recorded !== undefined && typeof body.recorded !== 'boolean') throw new RouteError(400, 'invalid_audit_query');
+      return { audit: await read(body.id, signal, who.agentId, body.recorded) };
+    }],
     ['auditor_list', { type: 'object', properties: { projectId: { type: 'string' }, date: { type: 'string' },
       cursor: { type: 'string' }, limit: { type: 'integer' } }, additionalProperties: false },
     (body, who, signal) => list(body, signal, who.agentId)],
@@ -726,6 +737,7 @@ export async function activate(context) {
   ];
   for (const [name, inputSchema, handler] of specs) context.tools?.register({ name, description: name === 'auditor_submit'
       ? 'Dispatch independent auditors when an inspection is requested or useful. Reports and verdicts are evidence for the agent to evaluate under the operator’s requirements. Project policy is frozen at submission: Engineer is advisory (record decisions and rationale with auditor_decide); Strict requires a subsequent PASS on the exact corrected snapshot before proceeding after a non-PASS, unless the operator records an exception. Strict does not require audits for every task and does not restrict Core tools. With wake omitted, the returned waitReceiptId supports mod_wait when continued work needs the result; save the original scope and next decision. Set wake:true for a standalone audit report the operator asked for. Result delivery does not choose review or release policy.'
+      : name === 'auditor_read' ? 'Read an owned audit. For [mod:burrow-auditor:audit:id] references use {id, recorded:true}. Ordinary reads reconcile work and may start a comparison.'
       : name === 'auditor_list' ? 'List your audits in live chronological pages. Follow nextCursor while hasMore even on empty indexing pages. If inventoryIncomplete, refresh from the start after storage recovers.'
       : name === 'auditor_decide' ? 'Record the engineer’s action and rationale on an owned terminal audit. Engineer findings are advisory; proceeding on blocked Strict work is rejected. Only the operator can authorize an exception through the operator interface. This is a decision record, not a tool or release permission.'
         : `Burrow Auditor: ${name.replaceAll('_', ' ')}`,
