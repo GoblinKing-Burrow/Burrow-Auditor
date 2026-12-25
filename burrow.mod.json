@@ -1,7 +1,7 @@
 {
   "id": "burrow-auditor",
   "name": "Auditor",
-  "version": "2026.12.24",
+  "version": "2026.12.25",
   "minCoreVersion": "2026.11.27.3",
   "server": "server/index.mjs",
   "ui": {
