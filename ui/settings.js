@@ -58,7 +58,7 @@ export function mountSettings(ctx) {
     refreshing = false,
     failure = '',
     feedback = '';
-  let status, error, form, saveButton, reloadButton, runButton, runHint, refreshButton;
+  let status, error, form, saveButton, discardButton, reloadButton, runButton, runHint, refreshButton;
   const configDirty = () =>
     baseline !== null && JSON.stringify(projects) !== JSON.stringify(baseline.projects);
   const manual = runDialog({
@@ -83,12 +83,13 @@ export function mountSettings(ctx) {
     const changed = configDirty();
     if (saveButton) {
       saveButton.disabled = !baseline || anyBusy() || !changed;
-      saveButton.textContent = saving ? 'Saving…' : 'Save projects';
+      discardButton.disabled = saveButton.disabled;
+      saveButton.textContent = saving ? 'Saving…' : 'Save changes';
     }
     if (reloadButton) reloadButton.disabled = anyBusy();
     if (form)
       for (const input of form.querySelectorAll('input, select, textarea, button')) {
-        if (input === saveButton || input === reloadButton) continue;
+        if (input === saveButton || input === discardButton || input === reloadButton) continue;
         input.disabled =
           anyBusy() ||
           input.dataset.unavailable === 'true' ||
@@ -139,8 +140,12 @@ export function mountSettings(ctx) {
   }
   function discard() {
     if (!alive || anyBusy() || !baseline) return;
-    projects = structuredClone(baseline.projects);
     manual.discard();
+    discardProjects();
+  }
+  function discardProjects() {
+    if (!alive || anyBusy() || !baseline) return;
+    projects = structuredClone(baseline.projects);
     if (!selected()) selectedId = projects[0]?.id || '';
     failure = '';
     feedback = '';
@@ -314,7 +319,7 @@ export function mountSettings(ctx) {
     if (anyBusy()) return;
     const yes = await confirm({
       title: 'Remove project?',
-      message: `Remove ${p.name || 'this project'} from configuration? Archived audits are kept. Save projects to apply this change.`,
+      message: `Remove ${p.name || 'this project'} from configuration? Archived audits are kept. Save changes to apply this change.`,
       confirmLabel: 'Remove project',
       tone: 'danger',
     });
@@ -540,6 +545,7 @@ export function mountSettings(ctx) {
     const css = sheet.querySelector('link');
     sheet.replaceChildren(css || el('span'));
     saveButton =
+      discardButton =
       reloadButton =
       runButton =
       form =
@@ -587,6 +593,7 @@ export function mountSettings(ctx) {
           ),
       ),
     );
+    discardButton = button('Discard', discardProjects, { class: 'secondary' });
     reloadButton = button('Reload saved settings', () => {
       if (!anyBusy())
         navigate(() => {
@@ -595,7 +602,7 @@ export function mountSettings(ctx) {
     });
     const p = selected();
     if (!p) {
-      saveButton = button('Save projects', () => void save(), {
+      saveButton = button('Save changes', () => void save(), {
         class: 'primary',
       });
       status = el('p', { class: 'settings-status', role: 'status' });
@@ -606,7 +613,7 @@ export function mountSettings(ctx) {
           { class: 'settings-help' },
           'Add a project to configure its audit context and runners.',
         ),
-        el('div', { class: 'model-actions' }, saveButton, reloadButton),
+        el('div', { class: 'model-actions' }, discardButton, saveButton, reloadButton),
         status,
       );
       publish();
@@ -678,7 +685,7 @@ export function mountSettings(ctx) {
         'One or more independent audits. The same harness can use different models. Availability is not a quota or inference check.',
       ),
     );
-    saveButton = button('Save projects', null, {
+    saveButton = button('Save changes', null, {
       class: 'primary',
       type: 'submit',
     });
@@ -703,6 +710,7 @@ export function mountSettings(ctx) {
             class: 'danger',
           }),
           reloadButton,
+          discardButton,
           saveButton,
         ),
       ),
