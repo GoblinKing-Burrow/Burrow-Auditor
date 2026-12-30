@@ -613,7 +613,7 @@ export function mountSettings(ctx) {
           { class: 'settings-help' },
           'Add a project to configure its audit context and runners.',
         ),
-        el('div', { class: 'model-actions' }, discardButton, saveButton, reloadButton),
+        el('div', { class: 'model-actions' }, ...(ctx.sharedActions === true ? [] : [discardButton, saveButton]), reloadButton),
         status,
       );
       publish();
@@ -710,14 +710,13 @@ export function mountSettings(ctx) {
             class: 'danger',
           }),
           reloadButton,
-          discardButton,
-          saveButton,
+          ...(ctx.sharedActions === true ? [] : [discardButton, saveButton]),
         ),
       ),
     );
     form.addEventListener('submit', (event) => {
       event.preventDefault();
-      void save();
+      if (ctx.sharedActions !== true) void save();
     });
     sheet.append(form);
     runButton = button(
